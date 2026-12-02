@@ -136,7 +136,7 @@ jobs:
           git -C vcpkg fetch --no-tags origin "$vcpkg_baseline"
           git -C vcpkg checkout --detach FETCH_HEAD
           test "$(git -C vcpkg rev-parse --is-shallow-repository)" = "false"
-          ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          bash ./.github/scripts/bootstrap-vcpkg-with-retry.sh ./vcpkg
 
       - name: Install dependencies
         shell: bash
