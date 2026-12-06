@@ -37,7 +37,19 @@ private:
 };
 class Operation final : public llm::IAsyncLlmOperation {
 public:
-    void Cancel() noexcept override { cancelled = true; }
+    void Cancel() noexcept override {
+        {
+            std::lock_guard lock(mutex);
+            cancelled = true;
+        }
+        cv.notify_all();
+    }
+    bool WaitCancelled(std::chrono::milliseconds timeout = 3000ms) {
+        std::unique_lock lock(mutex);
+        return cv.wait_for(lock, timeout, [&] { return cancelled.load(); });
+    }
+    std::mutex mutex;
+    std::condition_variable cv;
     std::atomic<bool> cancelled{false};
 };
 class ScriptedLlm final : public llm::IAsyncLlmClient {
@@ -176,7 +188,7 @@ TEST_F(AgentTaskRuntimeTest, TimeoutCompletesOnceButRetainsAdmissionUntilProvide
     deadlines->Fire();
     ASSERT_EQ(future.wait_for(3s), std::future_status::ready);
     EXPECT_EQ(future.get(), ErrorCode::Timeout);
-    EXPECT_TRUE(llm->operation->cancelled);
+    EXPECT_TRUE(llm->operation->WaitCancelled());
     EXPECT_EQ(runtime->ActiveTasks(), 1U);
     auto rejected = runtime->Start(Request(), [](auto) { FAIL() << "rejected task completed"; });
     EXPECT_EQ(rejected.status().code(), ErrorCode::ResourceExhausted);
