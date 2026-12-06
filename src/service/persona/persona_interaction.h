@@ -37,6 +37,8 @@ struct PersonaSessionReclamationRequest {
 struct PersonaTurnRequest {
     ChatRequest turn;
     std::string trusted_user_uuid;
+    // 关闭时本轮双方使用中性情绪，会话 OU 状态保持原值。
+    bool emotion_enable = true;
 };
 
 struct PersonaInteractionSnapshot {

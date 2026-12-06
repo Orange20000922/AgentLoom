@@ -1,4 +1,6 @@
 #include "persona_gateway_server.h"
+#include "persona_interaction.h"
+#include "gateway_session_affinity_scheduler.h"
 #include "beast_http_client.h"
 #include "llm_protocol.h"
 #include "../../src/skill/skill_executor.h"
@@ -587,6 +589,138 @@ TEST(GatewayToolCallingStreamingTest, HidesFirstRoundTextDistinguishesGeneration
     EXPECT_EQ(tool_states, 2);
     harness.CheckFollowUp(true);
 }
+
+class CountingEmotionAnalyzer final : public persona::IEmotionAnalyzer, public persona::IAsyncEmotionAnalyzer {
+public:
+    core::Result<persona::EmotionAnalysis> Analyze(std::string_view text, std::string_view,
+        std::shared_ptr<const persona::PersonalityConfig>) override {
+        ++sync_calls;
+        return ResultFor(text);
+    }
+
+    core::Status AnalyzeAsync(std::string text, std::string,
+        std::shared_ptr<const persona::PersonalityConfig>, AnalyzeCompletion completion) override {
+        ++async_calls;
+        completion(ResultFor(text));
+        return core::Status::Ok();
+    }
+
+    std::atomic<int> sync_calls{0};
+    std::atomic<int> async_calls{0};
+    bool fail_reply = false;
+
+private:
+    core::Result<persona::EmotionAnalysis> ResultFor(std::string_view text) const {
+        if (fail_reply && text == "grounded final reply")
+            return core::Status::Error(core::ErrorCode::Unavailable, "reply emotion unavailable");
+        persona::EmotionAnalysis analysis;
+        analysis.emotion.primary = "joy";
+        analysis.emotion.intensity = 0.9;
+        analysis.emotion.probabilities = {{"joy", 1.0}};
+        return analysis;
+    }
+};
+
+enum class EmotionTurnMode { Sync, Async, Stream };
+class PersonaInteractionEmotionTest : public testing::TestWithParam<EmotionTurnMode> {};
+
+TEST_P(PersonaInteractionEmotionTest, TurnSwitchPreservesSessionStateAndProviderErrors) {
+    const bool async = GetParam() != EmotionTurnMode::Sync;
+    const bool stream = GetParam() == EmotionTurnMode::Stream;
+    core::ThreadPool compute({1, 32, "emotion-compute"});
+    core::ThreadPool io({1, 32, "emotion-io", std::make_shared<persona::GatewaySessionAffinityScheduler>()});
+    ASSERT_TRUE(compute.Start().ok());
+    ASSERT_TRUE(io.Start().ok());
+    persona::SessionManager sessions(compute, io);
+    auto emotion = std::make_shared<CountingEmotionAnalyzer>();
+    auto llm_client = std::make_shared<ToolCallingLlm>();
+    llm_client->skip_tools = true;
+    persona::PersonaRuntime runtime(sessions, std::make_shared<TestMemory>(), emotion, llm_client,
+        persona::PersonaRuntimeOptions{.default_model = "emotion-test"}, nullptr, nullptr, nullptr,
+        core::LoggerAdapter::ForModule("test"), nullptr, async ? llm_client : nullptr);
+    persona::PersonaInteraction interaction(sessions, runtime);
+    persona::CreateSessionRequest create;
+    create.session_id = kSession;
+    create.user_uuid = kUser;
+    create.persona_id = "test-persona";
+    create.personality.name = create.persona_id;
+    create.emotion_state_config.noise_sigma = 0.0;
+    ASSERT_TRUE(interaction.CreateSession(create).ok());
+
+    auto submit = [&](std::optional<bool> enabled) -> core::Result<persona::ChatResponse> {
+        persona::PersonaTurnRequest request;
+        request.trusted_user_uuid = kUser;
+        request.turn.session_id = kSession;
+        request.turn.user_input = "hello";
+        request.turn.stream = stream;
+        auto streamed = std::make_shared<std::string>();
+        request.turn.event_sink = [streamed](const auto& event) {
+            if (event.kind == llm::LlmStreamEventKind::TextDelta) *streamed += event.text;
+            return core::Status::Ok();
+        };
+        if (enabled.has_value()) request.emotion_enable = *enabled;
+        auto promise = std::make_shared<std::promise<core::Result<persona::ChatResponse>>>();
+        auto future = promise->get_future();
+        auto status = interaction.SubmitTurn(std::move(request), [promise](auto result) {
+            promise->set_value(std::move(result));
+        });
+        if (!status.ok()) return status;
+        if (future.wait_for(std::chrono::seconds(3)) != std::future_status::ready)
+            return core::Status::Error(core::ErrorCode::Unavailable, "turn completion timed out");
+        if (stream) EXPECT_EQ(*streamed, "grounded final reply");
+        return future.get();
+    };
+
+    // 先运行缺省开启的回合，确保后续比较针对已有历史的 OU 状态。
+    auto first = submit(std::nullopt);
+    ASSERT_TRUE(first.ok()) << first.status().message();
+    EXPECT_EQ(first.value().user_emotion.emotion.primary, "joy");
+    EXPECT_EQ(first.value().ai_emotion.emotion.primary, "joy");
+    EXPECT_EQ(emotion->sync_calls.load(), async ? 0 : 2);
+    EXPECT_EQ(emotion->async_calls.load(), async ? 2 : 0);
+    auto before = sessions.GetSessionSnapshot(kSession).value().emotion_state;
+    ASSERT_EQ(before.turn_count, 1);
+
+    emotion->fail_reply = true;
+    auto skipped = submit(false);
+    ASSERT_TRUE(skipped.ok()) << skipped.status().message();
+    EXPECT_EQ(skipped.value().turn_index, 2u);
+    for (const auto& analysis : {skipped.value().user_emotion, skipped.value().ai_emotion}) {
+        EXPECT_EQ(analysis.emotion.primary, "neutral");
+        EXPECT_EQ(analysis.emotion.intensity, 0.0);
+        EXPECT_EQ(analysis.emotion.primary_prob, 1.0);
+        EXPECT_EQ(analysis.emotion.probabilities.size(), 1u);
+        EXPECT_EQ(analysis.emotion.probabilities.at("neutral"), 1.0);
+        EXPECT_EQ(analysis.behavior, "unknown");
+        EXPECT_EQ(analysis.tone, "neutral");
+    }
+    EXPECT_EQ(emotion->sync_calls.load(), async ? 0 : 2);
+    EXPECT_EQ(emotion->async_calls.load(), async ? 2 : 0);
+    auto after = sessions.GetSessionSnapshot(kSession).value().emotion_state;
+    EXPECT_EQ(after.turn_count, before.turn_count);
+    EXPECT_EQ(after.valence, before.valence);
+    EXPECT_EQ(after.arousal, before.arousal);
+    EXPECT_EQ(after.prev_valence, before.prev_valence);
+    EXPECT_EQ(after.last_emotion, before.last_emotion);
+    EXPECT_EQ(after.sustained_label, before.sustained_label);
+    EXPECT_EQ(after.sustained_turns, before.sustained_turns);
+
+    // 恢复分析后，回复侧的 provider 错误仍传给调用方，失败回合不提交。
+    auto failed = submit(true);
+    ASSERT_FALSE(failed.ok());
+    EXPECT_EQ(failed.status().code(), core::ErrorCode::Unavailable);
+    EXPECT_EQ(emotion->sync_calls.load(), async ? 0 : 4);
+    EXPECT_EQ(emotion->async_calls.load(), async ? 4 : 0);
+    EXPECT_EQ(sessions.GetSessionSnapshot(kSession).value().recent_turn_count, 2u);
+    // 回调已交付时工作线程仍可能在收尾，先排空线程池再析构 Runtime 与 Session。
+    runtime.Shutdown();
+    sessions.Shutdown();
+    io.Shutdown(true);
+    compute.Shutdown(true);
+}
+
+INSTANTIATE_TEST_SUITE_P(SyncAsyncStreaming, PersonaInteractionEmotionTest,
+    testing::Values(EmotionTurnMode::Sync, EmotionTurnMode::Async, EmotionTurnMode::Stream));
 
 class RequiredLookupPolicy final : public skill::ISkillToolPolicy {
 public:

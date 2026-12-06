@@ -347,7 +347,8 @@ public:
     /// 异步提交对话；callback 恰好调用一次并携带最终 Result。
     /// @param request 本轮 session、输入、trace 和生成参数。
     /// @param callback 完成回调，不得为空；可能在线程池工作线程执行。
-    core::Status SubmitChat(ChatRequest request, ChatCallback callback);
+    /// @param emotion_enable 关闭时跳过本轮双方情绪分析与会话 OU 状态推进。
+    core::Status SubmitChat(ChatRequest request, ChatCallback callback, bool emotion_enable = true);
     bool SupportsStreaming() const noexcept {
         return dynamic_cast<llm::IAsyncStreamingLlmClient*>(async_llm_client_.get()) != nullptr;
     }
@@ -383,6 +384,7 @@ private:
     };
 
     struct PreparedChat {
+        bool emotion_enable = true;
         ChatRequest request;
         RecalledContext memory;
         EmotionAnalysis user_emotion;
@@ -410,7 +412,7 @@ private:
         EmotionStateTracker emotion_state;
     };
 
-    core::Result<PreparedChat> PrepareChat(SessionState& session, ChatRequest request);
+    core::Result<PreparedChat> PrepareChat(SessionState& session, ChatRequest request, bool emotion_enable);
     core::Result<PreparedChat> PrepareChatBeforeEmotion(
         SessionState& session,
         ChatRequest request,
@@ -420,7 +422,8 @@ private:
         SessionState& session,
         PreparedChat prepared,
         std::vector<ConversationTurn> recent_copy,
-        EmotionAnalysis emotion);
+        EmotionAnalysis emotion,
+        bool emotion_enable);
     agent::skill::SkillToolCallContext ToolCallContext(const SessionState& session,
         const PreparedChat& prepared) const;
     core::Status ResolveToolPlan(const SessionState& session, PreparedChat& prepared,
@@ -477,6 +480,7 @@ private:
     core::Result<std::shared_ptr<AsyncTurnOperation>> BeginAsyncTurnOperation(
         SessionState session,
         ChatRequest request,
+        bool emotion_enable,
         std::shared_ptr<std::optional<ChatResponse>> response_holder,
         SessionManager::SessionTurnAsyncFinish finish,
         std::chrono::steady_clock::time_point submitted_at);
