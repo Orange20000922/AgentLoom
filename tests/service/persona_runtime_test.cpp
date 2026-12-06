@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <tuple>
 
 namespace {
 
@@ -1232,9 +1233,10 @@ TEST(PersonaRuntimeTest, ShutdownWaitsForAcceptedAsyncMemoryContinuation) {
 }
 
 // 同步和异步都走实际 Session/Persona 完成链路，缓存直返不得重复计入历史生成用量。
-class PersonaAnswerCacheUsageTest : public ::testing::TestWithParam<bool> {};
+class PersonaAnswerCacheUsageTest : public ::testing::TestWithParam<std::tuple<bool, bool>> {};
 
 TEST_P(PersonaAnswerCacheUsageTest, CachedAnswerReturnsZeroUsageWithoutCallingLlm) {
+    const auto [async, emotion_enable] = GetParam();
     core::ThreadPool compute({1, 32, "cache-usage-compute"});
     // 异步 Session 要求按 key 串行直到完成，复用现有 affinity 调度器。
     core::ThreadPool io({1, 32, "cache-usage-io",
@@ -1248,10 +1250,10 @@ TEST_P(PersonaAnswerCacheUsageTest, CachedAnswerReturnsZeroUsageWithoutCallingLl
     auto async_llm = std::make_shared<ManualAsyncLlmClient>();
     auto answer_cache = std::make_shared<agent::test::FixedAnswerCacheProvider>();
     PersonaRuntime runtime(
-        sessions, memory, std::make_shared<NeutralEmotionAnalyzer>(), llm,
+        sessions, memory, std::make_shared<FixedEmotionAnalyzer>(MakeEmotion("joy", 0.9)), llm,
         PersonaRuntimeOptions{.default_model = "test-model"}, answer_cache, nullptr, nullptr,
         core::LoggerAdapter::ForModule("test"), nullptr,
-        GetParam() ? async_llm : nullptr);
+        async ? async_llm : nullptr);
 
     std::promise<core::Result<ChatResponse>> promise;
     auto future = promise.get_future();
@@ -1260,11 +1262,16 @@ TEST_P(PersonaAnswerCacheUsageTest, CachedAnswerReturnsZeroUsageWithoutCallingLl
     request.user_input = "cached question";
     const auto submitted = runtime.SubmitChat(std::move(request), [&promise](auto result) {
         promise.set_value(std::move(result));
-    });
+    }, emotion_enable);
     ASSERT_TRUE(submitted.ok()) << submitted.message();
     ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
     auto result = future.get();
     ASSERT_TRUE(result.ok()) << result.status().message();
+    // 异步缓存命中复用同步回复收尾路径，仍须遵守本轮开关。
+    EXPECT_EQ(result.value().user_emotion.emotion.primary, emotion_enable ? "joy" : "neutral");
+    EXPECT_EQ(result.value().ai_emotion.emotion.primary, emotion_enable ? "joy" : "neutral");
+    EXPECT_EQ(sessions.GetSessionSnapshot("session-runtime").value().emotion_state.turn_count,
+              emotion_enable ? 1 : 0);
     EXPECT_TRUE(result.value().answer_cache.hit);
     EXPECT_EQ(result.value().response, "cached answer");
     EXPECT_EQ(result.value().prompt_tokens, 0);
@@ -1281,7 +1288,8 @@ TEST_P(PersonaAnswerCacheUsageTest, CachedAnswerReturnsZeroUsageWithoutCallingLl
     compute.Shutdown(true);
 }
 
-INSTANTIATE_TEST_SUITE_P(SyncAndAsync, PersonaAnswerCacheUsageTest, ::testing::Bool());
+INSTANTIATE_TEST_SUITE_P(SyncAndAsync, PersonaAnswerCacheUsageTest,
+                         ::testing::Combine(::testing::Bool(), ::testing::Bool()));
 
 TEST(PersonaRuntimeTest, BuildsMessagesFromL0AndLastTenRawTurns) {
     core::ThreadPool compute({1, 32, "runtime-compute"});

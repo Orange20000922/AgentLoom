@@ -137,7 +137,7 @@ core::Status PersonaInteraction::SubmitTurn(PersonaTurnRequest request,
         return core::Status::Error(core::ErrorCode::FailedPrecondition,
                                    "session is not active");
     }
-    auto status = runtime_.SubmitChat(std::move(request.turn), std::move(callback));
+    auto status = runtime_.SubmitChat(std::move(request.turn), std::move(callback), request.emotion_enable);
     if (!status.ok()) {
         logger_.error("[persona-interaction] submit turn failed: {}", status.message());
     }
