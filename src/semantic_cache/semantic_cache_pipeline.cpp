@@ -112,6 +112,12 @@ core::Status ReadStringMap(const char*& p,
 core::Result<std::vector<float>> EncodeText(const SemanticCachePipelineOptions& options,
                                             const SemanticCachePipelineDeps& deps,
                                             std::string_view text) {
+    if (deps.text_pipeline) {
+        auto row = deps.text_pipeline->Encode(text);
+        if (row.ok() && row.value().size() != kExpectedEmbeddingDim)
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "semantic cache embedding shape mismatch");
+        return row;
+    }
     if (!deps.tokenizer || !deps.embedding_model) {
         return core::Status::Error(core::ErrorCode::FailedPrecondition,
                                    "semantic cache tokenizer and embedding model are required");

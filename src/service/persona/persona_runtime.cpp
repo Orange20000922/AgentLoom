@@ -1,4 +1,5 @@
 #include "persona_runtime.h"
+#include "emotion_prefetch_skill.h"
 #include "../../core/text_validation.h"
 #include <algorithm>
 #include <atomic>
@@ -267,6 +268,7 @@ struct PersonaRuntime::AsyncTurnOperation final {
     ChatRequest request;
     const std::shared_ptr<::vector::TurnEmbeddingContext> turn_embeddings = std::make_shared<::vector::TurnEmbeddingContext>();
     const bool emotion_enable;
+    bool emotion_evidence = false;
     std::shared_ptr<std::optional<ChatResponse>> response_holder;
     SessionManager::SessionTurnAsyncFinish finish;
     std::string user_input;
@@ -305,9 +307,8 @@ PersonaRuntime::PersonaRuntime(SessionManager& sessions,
       memory_provider_(std::move(memory_provider)),
       async_memory_provider_(
           std::dynamic_pointer_cast<IAsyncMemoryContextProvider>(memory_provider_)),
-      emotion_analyzer_(std::move(emotion_analyzer)),
-      async_emotion_analyzer_(
-          std::dynamic_pointer_cast<IAsyncEmotionAnalyzer>(emotion_analyzer_)),
+      emotion_skill_(emotion_analyzer ? std::make_shared<EmotionPrefetchSkill>(
+          std::move(emotion_analyzer), options.emotion_prefetch) : nullptr),
       llm_client_(std::move(llm_client)),
       async_llm_client_(std::move(async_llm_client)),
       continuation_pool_(continuation_pool),
@@ -379,7 +380,7 @@ core::Status PersonaRuntime::SubmitChat(ChatRequest request, ChatCallback callba
     if (!callback) {
         return core::Status::Error(core::ErrorCode::InvalidArgument, "chat callback is required");
     }
-    if (!memory_provider_ || (emotion_enable && !emotion_analyzer_) || !llm_client_) {
+    if (!memory_provider_ || (emotion_enable && !emotion_skill_) || !llm_client_) {
         return core::Status::Error(core::ErrorCode::FailedPrecondition, "persona runtime dependencies are incomplete");
     }
     if (request.session_id.empty() ||
@@ -500,11 +501,14 @@ core::Status PersonaRuntime::SubmitChat(ChatRequest request, ChatCallback callba
             prepared.value().latency.compute_stage = Since(compute_started_at);
             prepared.value().io_submitted_at = std::chrono::steady_clock::now();
 
+            const bool post = prepared.value().emotion_evidence && options_.emotion_prefetch.post_turn;
             auto completed = CompleteWithLlm(session, std::move(prepared).value());
             if (!completed.ok()) {
                 return completed.status();
             }
             commit.trace_id = completed.value().trace_id;
+            if (post) commit.post_emotion = emotion_skill_->Post(
+                completed.value().response, commit.trace_id, session.personality);
             commit.turn.user_input = user_input;
             commit.turn.emotion = completed.value().user_emotion.emotion.primary;
             commit.turn.intensity = completed.value().user_emotion.emotion.intensity;
@@ -545,8 +549,10 @@ core::Result<PersonaRuntime::PreparedChat> PersonaRuntime::PrepareChat(SessionSt
     prepared.started_at = started;
     prepared.request = std::move(request);
 
-    auto emotion = emotion_enable
-        ? emotion_analyzer_->Analyze(prepared.request.user_input, prepared.request.trace_id, session.personality)
+    const bool evidence = emotion_enable && emotion_skill_->Accept(
+        prepared.request.user_input, session.emotion_state.state());
+    auto emotion = evidence
+        ? emotion_skill_->Run(prepared.request.user_input, prepared.request.trace_id, session.personality)
         : core::Result<EmotionAnalysis>(NeutralAnalysis());
     if (!emotion.ok()) {
         logger_.warn("[trace={}] [persona_runtime] user emotion failed session={} code={} reason={}",
@@ -600,7 +606,7 @@ core::Result<PersonaRuntime::PreparedChat> PersonaRuntime::PrepareChat(SessionSt
         std::move(after_memory).value(),
         std::move(recent_copy),
         std::move(emotion).value(),
-        emotion_enable);
+        emotion_enable, evidence);
 }
 
 core::Result<PersonaRuntime::PreparedChat> PersonaRuntime::PrepareChatBeforeEmotion(
@@ -728,15 +734,16 @@ core::Result<PersonaRuntime::PreparedChat> PersonaRuntime::PrepareChatAfterEmoti
     PreparedChat prepared,
     std::vector<ConversationTurn> recent_copy,
     EmotionAnalysis emotion,
-    bool emotion_enable) {
+    bool emotion_enable, bool evidence) {
+    prepared.emotion_evidence = evidence;
     prepared.emotion_enable = emotion_enable;
     prepared.user_emotion = std::move(emotion);
 
-    auto calibration_status = MaybeRecordEmotionCalibrationSample(
+    auto calibration_status = evidence ? MaybeRecordEmotionCalibrationSample(
         session,
         prepared.request,
         prepared.user_emotion,
-        recent_copy);
+        recent_copy) : core::Status::Ok();
     if (!calibration_status.ok()) {
         logger_.warn("[trace={}] [persona_runtime] emotion calibration sample skipped session={} reason={}",
                      prepared.request.trace_id,
@@ -1076,19 +1083,13 @@ core::Status PersonaRuntime::StartAsyncTurn(
                                    "async turn entered an invalid emotion phase");
     }
 
-    if (!operation->emotion_enable) {
+    operation->emotion_evidence = operation->emotion_enable && emotion_skill_->Accept(
+        operation->request.user_input, operation->session.emotion_state.state());
+    if (!operation->emotion_evidence) {
         OnAsyncUserEmotionCompleted(operation, NeutralAnalysis());
         return core::Status::Ok();
     }
-    if (!async_emotion_analyzer_) {
-        auto emotion = emotion_analyzer_->Analyze(
-            operation->request.user_input,
-            operation->request.trace_id,
-            operation->session.personality);
-        OnAsyncUserEmotionCompleted(operation, std::move(emotion));
-        return core::Status::Ok();
-    }
-    return async_emotion_analyzer_->AnalyzeAsync(
+    return emotion_skill_->RunAsync(
         operation->request.user_input,
         operation->request.trace_id,
         operation->session.personality,
@@ -1228,7 +1229,7 @@ void PersonaRuntime::OnAsyncMemoryCompleted(
                 std::move(prepared).value(),
                 std::move(recent_copy),
                 std::move(*operation->user_emotion),
-                operation->emotion_enable));
+                operation->emotion_enable, operation->emotion_evidence));
     } catch (const std::exception& exception) {
         operation->Finish(core::Status::Error(
             core::ErrorCode::InternalError, exception.what()));
@@ -1433,6 +1434,9 @@ void PersonaRuntime::FinishAsyncCompletedChat(
     try {
         SessionTurnCommit commit;
         commit.trace_id = value.response.trace_id;
+        if (operation->emotion_evidence && options_.emotion_prefetch.post_turn)
+            commit.post_emotion = emotion_skill_->Post(value.response.response, commit.trace_id,
+                                                        operation->session.personality);
         commit.turn.user_input = operation->user_input;
         commit.turn.emotion = value.response.user_emotion.emotion.primary;
         commit.turn.intensity = value.response.user_emotion.emotion.intensity;
@@ -1475,6 +1479,7 @@ void PersonaRuntime::FinishAsyncTurnOperation(const AsyncTurnOperation& operatio
 
 void PersonaRuntime::Shutdown() noexcept {
     std::lock_guard shutdown_lock(shutdown_mutex_);
+    if (emotion_skill_) emotion_skill_->Stop();
     callback_lifetime_.CloseAdmission();
     std::vector<std::shared_ptr<llm::IAsyncLlmOperation>> operations;
     std::vector<std::shared_ptr<AsyncTurnOperation>> turns;
@@ -1522,8 +1527,8 @@ core::Result<PersonaRuntime::CompletedChat> PersonaRuntime::FinalizeLlmCompletio
     prepared.latency.total = Since(prepared.started_at);
     prepared.latency.io_stage = Since(io_stage_start);
 
-    auto ai_emotion = prepared.emotion_enable
-        ? emotion_analyzer_->Analyze(completion.content, prepared.request.trace_id, session.personality)
+    auto ai_emotion = prepared.emotion_evidence && !options_.emotion_prefetch.post_turn
+        ? emotion_skill_->Run(completion.content, prepared.request.trace_id, session.personality)
         : core::Result<EmotionAnalysis>(NeutralAnalysis());
     if (!ai_emotion.ok()) {
         return ai_emotion.status();
@@ -1563,29 +1568,11 @@ core::Status PersonaRuntime::FinalizeLlmCompletionAsync(
     prepared.latency.total = Since(prepared.started_at);
     prepared.latency.io_stage = Since(io_stage_start);
 
-    if (!prepared.emotion_enable) {
+    if (!prepared.emotion_evidence || options_.emotion_prefetch.post_turn) {
         completion(FinalizeLlmCompletionAfterEmotion(
             session, std::move(prepared), std::move(llm_completion), NeutralAnalysis(), io_stage_start));
         return core::Status::Ok();
     }
-    if (!async_emotion_analyzer_) {
-        auto emotion = emotion_analyzer_->Analyze(
-            llm_completion.content,
-            prepared.request.trace_id,
-            session.personality);
-        if (!emotion.ok()) {
-            completion(emotion.status());
-        } else {
-            completion(FinalizeLlmCompletionAfterEmotion(
-                session,
-                std::move(prepared),
-                std::move(llm_completion),
-                std::move(emotion).value(),
-                io_stage_start));
-        }
-        return core::Status::Ok();
-    }
-
     auto state = std::make_shared<std::tuple<
         SessionState,
         PreparedChat,
@@ -1598,7 +1585,7 @@ core::Status PersonaRuntime::FinalizeLlmCompletionAsync(
     const auto text = std::get<2>(*state).content;
     const auto trace_id = std::get<1>(*state).request.trace_id;
     const auto personality = std::get<0>(*state).personality;
-    return async_emotion_analyzer_->AnalyzeAsync(
+    return emotion_skill_->RunAsync(
         text,
         trace_id,
         personality,
@@ -1651,7 +1638,9 @@ PersonaRuntime::FinalizeLlmCompletionAfterEmotion(
     std::chrono::steady_clock::time_point) {
 
     // 中性输入也会使 OU 状态漂移，因此关闭分析的回合必须跳过 Update。
-    if (prepared.emotion_enable) {
+    if (prepared.emotion_enable && !prepared.emotion_evidence) {
+        session.emotion_state.DecayTurn();
+    } else if (prepared.emotion_evidence) {
         auto state_update = session.emotion_state.Update(
             prepared.user_emotion.emotion.primary,
             prepared.user_emotion.emotion.intensity,

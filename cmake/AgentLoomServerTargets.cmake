@@ -19,6 +19,8 @@ target_link_libraries(agent_grpc_runtime PUBLIC
 )
 
 add_library(agent_emotion_server STATIC
+    src/service/inference/embedding_inference_service.h
+    src/service/inference/embedding_inference_service.cpp
     src/server/grpc/grpc_error.cpp
     src/server/grpc/grpc_error.h
     src/server/grpc/async_emotion_grpc_service.cpp
@@ -45,6 +47,9 @@ if(UNIX AND NOT APPLE)
 endif()
 
 target_link_libraries(agent_emotion_server PUBLIC
+    agent_vector
+    OpenSSL::Crypto
+    hiredis::hiredis
     agent_grpc_runtime
     multimodal_proto
     agent_core
@@ -152,7 +157,6 @@ if(BERT_BUILD_TESTS)
 
     add_executable(async_grpc_runtime_tests
         tests/server/async_grpc_runtime_test.cpp
-        src/server/grpc/async_emotion_grpc_service.cpp
     )
 
     target_include_directories(async_grpc_runtime_tests PRIVATE
@@ -160,7 +164,7 @@ if(BERT_BUILD_TESTS)
     )
 
     target_link_libraries(async_grpc_runtime_tests PRIVATE
-        agent_grpc_runtime
+        agent_emotion_server
         multimodal_proto
         GTest::gtest_main
     )

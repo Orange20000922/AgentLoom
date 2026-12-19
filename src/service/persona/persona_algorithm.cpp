@@ -159,6 +159,20 @@ core::Result<EmotionState> EmotionStateTracker::Update(std::string_view user_emo
     return state_;
 }
 
+void EmotionStateTracker::DecayTurn() {
+    // 无证据回合仅推进一次确定性 OU 漂移，不采样噪声也不伪造 neutral 刺激。
+    ApplyStimulus(0.0, 0.0);
+    ++state_.turn_count;
+}
+
+void EmotionStateTracker::AddReplyEvidence(std::string_view label, double intensity) {
+    auto projected = Project(label, intensity);
+    if (!projected.ok() || intensity <= 0 || !EmotionMap().contains(std::string(label))) return;
+    // 延迟证据只修正当前 VA，不重复推进时钟或标签持续轮数。
+    state_.valence = std::clamp(state_.valence + config_.beta * projected.value().valence, -1.0, 1.0);
+    state_.arousal = std::clamp(state_.arousal + config_.beta * projected.value().arousal, -1.0, 1.0);
+}
+
 core::Result<EmotionState> EmotionStateTracker::ApplyStimulus(double valence_delta,
                                                               double arousal_delta) {
     if (!std::isfinite(valence_delta) || !std::isfinite(arousal_delta)) {

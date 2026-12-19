@@ -37,11 +37,13 @@ public:
                     std::coroutine_handle<promise_type> handle) noexcept {
                     auto& promise = handle.promise();
                     if (promise.on_complete) {
+                        // get() 被唤醒后可能立刻销毁帧；通知后不再读取 promise。
                         auto callback = std::move(promise.on_complete);
                         try {
                             callback();
                         } catch (...) {
                         }
+                        return std::noop_coroutine();
                     }
                     if (promise.detached_completion) {
                         auto completion = std::move(promise.detached_completion);

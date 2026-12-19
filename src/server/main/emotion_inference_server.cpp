@@ -1,6 +1,7 @@
 #include "async_emotion_grpc_service.h"
 #include "async_emotion_inference_handler.h"
 #include "emotion_inference_service.h"
+#include "embedding_inference_service.h"
 #include "logger.h"
 #include "option_parser.h"
 #include "server_common.h"
@@ -59,7 +60,25 @@ int main(int argc, char** argv) {
              options.limits.max_batch_size);
 
     server_common::RuntimeStats stats;
-    auto emotion_service = std::make_shared<service::EmotionInferenceService>(options);
+    // 在监听之前完成全部启用模型的真实前向预热，避免默认健康服务提前放行。
+    std::shared_ptr<service::EmotionInferenceService> emotion_service;
+    if (!options.bert_model.empty()) {
+        emotion_service = std::make_shared<service::EmotionInferenceService>(options);
+        multimodal_inference::EmotionRequest warm;
+        warm.add_input_ids(101);
+        warm.add_input_ids(102);
+        warm.add_attention_mask(1);
+        warm.add_attention_mask(1);
+        for (int i = 0; i < 11; ++i) warm.add_personality(0.0f);
+        multimodal_inference::EmotionResponse response;
+        if (auto status = emotion_service->PredictEmotion(warm, response); !status.ok()) {
+            LOG_ERROR("BERT warmup failed: {}", status.message());
+            return 1;
+        }
+    } else if (options.embedding.onnx_model_path.empty()) {
+        LOG_ERROR("Configure --bert-model or --embedding-model");
+        return 1;
+    }
 
     core::ThreadPoolOptions worker_options;
     worker_options.worker_count = static_cast<std::size_t>(
@@ -87,7 +106,18 @@ int main(int argc, char** argv) {
         return 1;
     }
     auto runtime = std::move(runtime_result).value();
-    auto handler = std::make_shared<server::grpc_service::AsyncEmotionInferenceHandler>(
+    std::shared_ptr<service::EmbeddingInferenceService> embedding;
+    if (!options.embedding.onnx_model_path.empty()) {
+        auto result = service::EmbeddingInferenceService::Load(options, *worker_pool);
+        if (!result.ok()) {
+            LOG_ERROR("Embedding warmup failed: {}", result.status().message());
+            return 1;
+        }
+        embedding = std::move(result).value();
+        LOG_INFO("Embedding space: {}", embedding->SpaceId());
+    }
+    std::shared_ptr<server::grpc_service::AsyncEmotionInferenceHandler> handler;
+    if (emotion_service) handler = std::make_shared<server::grpc_service::AsyncEmotionInferenceHandler>(
         options, stats, emotion_service);
     std::shared_ptr<grpc_runtime::IAsyncUnaryRpcHandler<
         multimodal_inference::EmotionRequest,
@@ -96,7 +126,7 @@ int main(int argc, char** argv) {
         multimodal_inference::EmotionBatchRequest,
         multimodal_inference::EmotionBatchResponse>> batch_handler = handler;
     server::grpc_service::AsyncEmotionGrpcService grpc_service(
-        runtime, std::move(emotion_handler), std::move(batch_handler));
+        runtime, std::move(emotion_handler), std::move(batch_handler), embedding);
 
     grpc::EnableDefaultHealthCheckService(true);
     grpc::ServerBuilder builder;

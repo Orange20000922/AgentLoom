@@ -38,6 +38,15 @@ void EmotionConfigSection::LoadJson(const Json& root, MultimodalServerOptions& o
     if (!emotion) {
         return;
     }
+    if (const auto* prefetch = FindField(*emotion, Name(), "prefetch")) {
+        if (!prefetch->is_object()) throw std::runtime_error("emotion.prefetch must be an object");
+        auto& gate = options.emotion_prefetch;
+        SetSize(*prefetch, "emotion.prefetch", "cooldown_turns", gate.cooldown_turns, 0);
+        SetSize(*prefetch, "emotion.prefetch", "max_pending", gate.max_pending, 1);
+        SetBool(*prefetch, "emotion.prefetch", "post_turn", gate.post_turn);
+        if (const auto* words = FindField(*prefetch, "emotion.prefetch", "keywords"))
+            gate.keywords = words->get<std::vector<std::string>>();
+    }
     const Json* generation = FindField(*emotion, Name(), "generation");
     if (!generation) {
         return;

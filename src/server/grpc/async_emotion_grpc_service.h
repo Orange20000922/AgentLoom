@@ -8,10 +8,13 @@
 
 namespace server::grpc_service {
 
+using EmbedHandler = grpc_runtime::IAsyncUnaryRpcHandler<
+    multimodal_inference::EmbedTextsRequest, multimodal_inference::EmbedTextsResponse>;
 using AsyncEmotionGrpcServiceBase =
+    multimodal_inference::MultimodalInference::WithCallbackMethod_EmbedTexts<
     multimodal_inference::MultimodalInference::WithCallbackMethod_PredictEmotion<
         multimodal_inference::MultimodalInference::WithCallbackMethod_PredictEmotionBatch<
-            multimodal_inference::MultimodalInference::Service>>;
+            multimodal_inference::MultimodalInference::Service>>>;
 
 /// 通用异步运行时在 Emotion RPC 上的接入示例。
 class AsyncEmotionGrpcService final : public AsyncEmotionGrpcServiceBase {
@@ -23,7 +26,13 @@ public:
             multimodal_inference::EmotionResponse>> emotion_handler,
         std::shared_ptr<grpc_runtime::IAsyncUnaryRpcHandler<
             multimodal_inference::EmotionBatchRequest,
-            multimodal_inference::EmotionBatchResponse>> batch_handler = nullptr);
+            multimodal_inference::EmotionBatchResponse>> batch_handler = nullptr,
+        std::shared_ptr<EmbedHandler> embed_handler = nullptr);
+
+    grpc::ServerUnaryReactor* EmbedTexts(
+        grpc::CallbackServerContext* context,
+        const multimodal_inference::EmbedTextsRequest* request,
+        multimodal_inference::EmbedTextsResponse* response) override;
 
     grpc::ServerUnaryReactor* PredictEmotion(
         grpc::CallbackServerContext* context,
@@ -36,6 +45,7 @@ public:
         multimodal_inference::EmotionBatchResponse* response) override;
 
 private:
+    std::shared_ptr<EmbedHandler> embed_handler_;
     std::shared_ptr<grpc_runtime::AsyncGrpcRuntime> runtime_;
     std::shared_ptr<grpc_runtime::IAsyncUnaryRpcHandler<
         multimodal_inference::EmotionRequest,

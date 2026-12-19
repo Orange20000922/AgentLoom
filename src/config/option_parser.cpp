@@ -3,6 +3,7 @@
 #include "config_section.h"
 #include "server_config.h"
 
+#include <cstdlib>
 #include <iostream>
 #include <string_view>
 
@@ -10,6 +11,19 @@ MultimodalServerOptions ParseMultimodalOptions(int argc, char** argv) {
     MultimodalServerOptions options;
     options.grpc.max_receive_message_mb = 100;
     options.grpc.max_send_message_mb = 10;
+
+    // 环境变量只提供默认值，显式 JSON 和 CLI 优先。
+    if (auto v = std::getenv("BERT_MODEL")) options.bert_model = v;
+    if (auto v = std::getenv("EMBEDDING_MODEL")) options.embedding.onnx_model_path = v;
+    if (auto v = std::getenv("EMBEDDING_TOKENIZER")) options.embedding.tokenizer_path = v;
+    if (auto v = std::getenv("EMBEDDING_CACHE_REDIS_HOST")) options.embedding.embedding_cache_redis_host = v;
+    auto threads = [](const char* key, int& count) {
+        if (auto v = std::getenv(key)) count = server_config::ParseNonNegativeOption(key, v);
+    };
+    threads("BERT_INTRA_THREADS", options.bert_runtime.intra_op_num_threads);
+    threads("BERT_INTER_THREADS", options.bert_runtime.inter_op_num_threads);
+    threads("EMBEDDING_INTRA_THREADS", options.embedding.intra_op_num_threads);
+    threads("EMBEDDING_INTER_THREADS", options.embedding.inter_op_num_threads);
 
     if (auto config_path = server_config::FindConfigPath(argc, argv)) {
         server_config::LoadConfigFile(*config_path, options);
@@ -33,6 +47,10 @@ bool IsHelpRequested(int argc, char** argv) {
 void PrintUsage(const char* program) {
     std::cerr << "Usage: " << program << " --llm <model.gguf> [options]\n"
               << "\nModel options:\n"
+              << "  --embedding-model <model.onnx> --embedding-tokenizer <tokenizer.json>\n"
+              << "  --embedding-intra-threads <n> --embedding-inter-threads <n>\n"
+              << "  --embedding-cache-redis-host <host>  Optional independent cache\n"
+              << "  --bert-model <model.onnx>  Alias for --bert\n"
               << "  --bert <model.onnx>   BERT model path\n"
               << "  --vit <model.onnx>    ViT model path\n"
               << "  --llm <model.gguf>    LLM model path (required)\n"

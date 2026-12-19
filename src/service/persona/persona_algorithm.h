@@ -113,6 +113,8 @@ public:
     std::optional<std::string> GetPromptHint() const override;
     EmotionStateSnapshot Snapshot() const override;
 
+    void DecayTurn();
+    void AddReplyEvidence(std::string_view label, double intensity);
     static const std::unordered_map<std::string, EmotionVa>& EmotionMap();
     static const std::unordered_map<std::string, std::string>& StateHintMap();
     static std::string StateToLabel(double valence, double arousal);

@@ -499,6 +499,26 @@ core::Status SessionManager::SubmitIoFromSessionTask(const SessionState& locked_
                   std::move(identity));
 }
 
+void SessionManager::DispatchPostEmotion(const std::shared_ptr<SessionSlot>& slot, std::string session_id,
+                                         SessionTurnReceipt receipt, PostTurnEmotion post) noexcept {
+    try {
+        // 弱引用隔离同名重建；sequence 在下轮取快照时失效，turn_index 是提交版本。
+        post(compute_pool_, [weak = std::weak_ptr(slot), session_id = std::move(session_id), receipt](
+                                const EmotionInfo& evidence) {
+            auto current = weak.lock();
+            if (!current) return;
+            std::lock_guard lock(current->mutex);
+            auto& state = current->state;
+            if (state.status != SessionStatus::Active || state.session_id != session_id ||
+                current->next_turn_sequence != receipt.sequence + 1 ||
+                state.metrics.turn_count != receipt.turn_index) return;
+            state.emotion_state.AddReplyEvidence(evidence.primary, evidence.intensity);
+        });
+    } catch (...) {
+        logger_.warn("post-turn emotion dispatch skipped");
+    }
+}
+
 core::Status SessionManager::SubmitTurn(DispatchOptions options,
                                         SessionTurnTask task,
                                         SessionTurnCompletion completion) {
@@ -608,6 +628,8 @@ core::Status SessionManager::SubmitTurn(DispatchOptions options,
 
             // Turn 状态已经完成 snapshot/commit 后释放 lane；callback/WS 背压不应阻塞下一 Turn。
             turn_lock.unlock();
+            if (turn_status.ok() && commit.post_emotion)
+                DispatchPostEmotion(slot, session_id, receipt, std::move(commit.post_emotion));
 
             if (!turn_status.ok()) {
                 logger_.warn("[trace={}] [session] turn failed module={} op={} session={} reason={}",
@@ -764,6 +786,7 @@ core::Status SessionManager::SubmitTurnAsync(DispatchOptions options,
                         ? core::Status::Ok()
                         : result.status();
                     SessionTurnReceipt receipt;
+                    PostTurnEmotion post;
                     if (result.ok()) {
                         auto commit = std::move(result).value();
                         std::lock_guard lock(slot->mutex);
@@ -786,6 +809,7 @@ core::Status SessionManager::SubmitTurnAsync(DispatchOptions options,
                             while (slot->state.recent_history.size() > slot->state.max_recent_turns) {
                                 slot->state.recent_history.pop_front();
                             }
+                            post = std::move(commit.post_emotion);
                             receipt.sequence = sequence;
                             receipt.turn_index = slot->state.metrics.turn_count;
                         }
@@ -798,6 +822,8 @@ core::Status SessionManager::SubmitTurnAsync(DispatchOptions options,
                     }
 
                     // 先释放 scheduler lane/quota，再执行可能带 WebSocket 背压的业务 callback。
+                    if (turn_status.ok() && post)
+                        DispatchPostEmotion(slot, session_id, receipt, std::move(post));
                     completion_state->deferred.Complete(turn_status);
                     if (turn_status.ok()) {
                         operation_state->Finish(receipt, true);

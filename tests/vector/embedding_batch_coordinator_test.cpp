@@ -135,6 +135,25 @@ protected:
     std::unique_ptr<vector::EmbeddingBatchCoordinator> coordinator_;
 };
 
+TEST_F(EmbeddingBatchCoordinatorTest, OnlinePrecedesQueuedBackgroundAndPreservesFifo) {
+    coordinator_ = std::make_unique<vector::EmbeddingBatchCoordinator>(compute_pool_, provider_,
+        vector::EmbeddingBatchCoordinatorOptions{8, 3, std::chrono::seconds(2), 1});
+    ASSERT_TRUE(coordinator_->Start().ok());
+    std::promise<void> done;
+    auto future = done.get_future();
+    std::vector<std::string> order;
+    for (std::string id : {"bg1", "bg2", "online"}) {
+        ASSERT_TRUE(coordinator_->Submit({.session_id = id, .text = id,
+            .completion = [&, id](auto result) {
+                EXPECT_TRUE(result.ok());
+                order.push_back(id);
+                if (order.size() == 3) done.set_value();
+            }, .background = id != "online"}).ok());
+    }
+    ASSERT_EQ(future.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    EXPECT_EQ(order, (std::vector<std::string>{"online", "bg1", "bg2"}));
+}
+
 TEST_F(EmbeddingBatchCoordinatorTest, FlushesFullBatchWithoutBlockingWorkerAdmission) {
     coordinator_ = std::make_unique<vector::EmbeddingBatchCoordinator>(
         compute_pool_, provider_,

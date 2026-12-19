@@ -29,6 +29,9 @@
 #include "vector_index_manager.h"
 #include "long_term_memory_compressor.h"
 #include "embedding_pipeline.h"
+#include "grpc_text_embedding_model.h"
+#include <grpcpp/create_channel.h>
+#include <grpcpp/security/credentials.h>
 #include "hf_tokenizer.h"
 #include "onnx_text_embedding_model.h"
 #include "tool_memory_provider.h"
@@ -603,7 +606,24 @@ core::Result<L0MemoryCacheBundle> CreateL0MemoryCache(
 
 core::Result<std::shared_ptr<vector::EmbeddingPipeline>> CreateEmbeddingPipeline(
     const ToolConfig& config,
-    std::shared_ptr<vector::OnnxTextEmbeddingModel> embedding_model) {
+    std::shared_ptr<vector::OnnxTextEmbeddingModel> embedding_model,
+    bool background = false) {
+    const auto& c = config.embedding;
+    if (!c.grpc_target.empty()) {
+        vector::GrpcEmbeddingOptions remote;
+        remote.expected_space_id = c.expected_space_id;
+        remote.dimension = c.expected_dimension;
+        remote.pooling = c.pooling_strategy == "cls" ? vector::PoolingStrategy::Cls : vector::PoolingStrategy::Mean;
+        remote.normalize = c.normalize;
+        remote.tenant_id = c.tenant_id;
+        remote.token = c.auth_token;
+        remote.auth_header = c.auth_metadata_key;
+        remote.timeout = std::chrono::milliseconds(c.deadline_ms);
+        if (background) remote.priority = multimodal_inference::EMBED_PRIORITY_BACKGROUND;
+        auto channel = grpc::CreateChannel(c.grpc_target, grpc::InsecureChannelCredentials());
+        return std::make_shared<vector::EmbeddingPipeline>(
+            std::make_shared<vector::GrpcTextEmbeddingModel>(std::move(channel), std::move(remote)));
+    }
     if (!fs::exists(config.embedding.tokenizer_path)) {
         return core::Status::Error(core::ErrorCode::NotFound, "tokenizer not found: " + config.embedding.tokenizer_path);
     }
@@ -619,20 +639,10 @@ core::Result<std::shared_ptr<vector::EmbeddingPipeline>> CreateEmbeddingPipeline
     }
     auto tokenizer_ptr = std::make_shared<vector::HfTokenizer>(std::move(tokenizer).value());
 
+    vector::EmbeddingPipelineOptions options;
+    options.tokenizer_options.max_length = c.max_length;
     return std::make_shared<vector::EmbeddingPipeline>(
-        std::move(tokenizer_ptr),
-        std::move(embedding_model));
-}
-
-core::Result<std::shared_ptr<agent::document::IDocumentEmbeddingProvider>> CreateDocumentEmbeddingProvider(
-    const ToolConfig& config,
-    std::shared_ptr<vector::OnnxTextEmbeddingModel> embedding_model) {
-    auto pipeline = CreateEmbeddingPipeline(config, std::move(embedding_model));
-    if (!pipeline.ok()) {
-        return pipeline.status();
-    }
-    return std::shared_ptr<agent::document::IDocumentEmbeddingProvider>(
-        std::make_shared<DocumentEmbeddingProvider>(std::move(pipeline).value()));
+        std::move(tokenizer_ptr), std::move(embedding_model), options);
 }
 
 core::Result<std::shared_ptr<agent::document::IDocumentLlmChunkCache>> CreateDocumentLlmChunkCache(
@@ -660,25 +670,10 @@ core::Result<std::shared_ptr<agent::document::IDocumentLlmChunkCache>> CreateDoc
 
 core::Result<std::shared_ptr<agent::semantic_cache::ISemanticCache>> CreateDocumentSemanticCache(
     const ToolConfig& config,
-    std::shared_ptr<vector::OnnxTextEmbeddingModel> embedding_model) {
+    std::shared_ptr<vector::EmbeddingPipeline> pipeline_model) {
     if (!config.document_semantic_cache.enabled) {
         return std::shared_ptr<agent::semantic_cache::ISemanticCache>{};
     }
-    if (!fs::exists(config.embedding.tokenizer_path)) {
-        return core::Status::Error(core::ErrorCode::NotFound, "tokenizer not found: " + config.embedding.tokenizer_path);
-    }
-    if (!embedding_model) {
-        return core::Status::Error(
-            core::ErrorCode::FailedPrecondition,
-            "shared embedding model is required");
-    }
-
-    auto tokenizer = vector::HfTokenizer::LoadFromFile(config.embedding.tokenizer_path);
-    if (!tokenizer.ok()) {
-        return tokenizer.status();
-    }
-    auto tokenizer_ptr = std::make_shared<vector::HfTokenizer>(std::move(tokenizer).value());
-
     agent::semantic_cache::RedisPoolOptions redis_options;
     redis_options.host = config.document_semantic_cache.redis_host;
     redis_options.port = std::to_string(config.document_semantic_cache.redis_port);
@@ -709,8 +704,7 @@ core::Result<std::shared_ptr<agent::semantic_cache::ISemanticCache>> CreateDocum
         config.document_semantic_cache.max_cached_records);
 
     agent::semantic_cache::SemanticCachePipelineDeps deps;
-    deps.tokenizer = std::move(tokenizer_ptr);
-    deps.embedding_model = std::move(embedding_model);
+    deps.text_pipeline = std::move(pipeline_model);
     deps.index_manager = std::move(index);
 
     agent::semantic_cache::SemanticCachePipelineOptions options;
@@ -852,7 +846,8 @@ core::Result<std::shared_ptr<agent::service::persona::IToolMemoryProvider>> Crea
 
     agent::vector_storage::CollectionDescriptor collection;
     collection.name = config.skills.tool_memory_collection_name;
-    collection.embedding_model_fingerprint = "configured";
+    collection.embedding_model_fingerprint = config.embedding.grpc_target.empty()
+        ? "configured" : config.embedding.expected_space_id;
     collection.tokenizer_fingerprint = "configured";
     collection.pooling_strategy = config.embedding.pooling_strategy;
     collection.normalization = config.embedding.normalize ? "l2" : "none";
@@ -1066,17 +1061,15 @@ int main(int argc, char** argv) {
         auto llm_bundle = std::move(llm).value();
         auto llm_client = llm_bundle.sync;
 
-        auto loaded_embedding_model = CreateEmbeddingModel(config);
-        if (!loaded_embedding_model.ok()) {
-            logging::Shutdown();
-            return Fail("embedding model: " + loaded_embedding_model.status().message());
+        // 远程模式不加载本地 ONNX 或 tokenizer。在线召回与后台知识任务分流。
+        std::shared_ptr<vector::OnnxTextEmbeddingModel> embedding_model;
+        if (config.embedding.grpc_target.empty()) {
+            auto loaded = CreateEmbeddingModel(config);
+            if (!loaded.ok()) return Fail("embedding model: " + loaded.status().message());
+            embedding_model = std::move(loaded).value();
+        } else {
+            config.l3_memory.embedding_fingerprint = config.embedding.expected_space_id;
         }
-        auto embedding_model = std::move(loaded_embedding_model).value();
-        LOG_INFO("[agent-gateway] embedding model loaded once provider={} model={}",
-                 embedding_model->GetActiveExecutionProvider(),
-                 config.embedding.onnx_model_path);
-
-        // 三层共用相同编码空间，但分别解析自己的分区和召回策略。
         auto turn_pipeline = CreateEmbeddingPipeline(config, embedding_model);
         if (!turn_pipeline.ok()) {
             logging::Shutdown();
@@ -1095,7 +1088,9 @@ int main(int argc, char** argv) {
                  config.embedding.tokenizer_path,
                  config.embedding.onnx_model_path);
 
-        auto l3 = CreateL3MemoryCompressor(config, llm_client, turn_pipeline.value());
+        auto background = CreateEmbeddingPipeline(config, embedding_model, true);
+        if (!background.ok()) return Fail("background embedding: " + background.status().message());
+        auto l3 = CreateL3MemoryCompressor(config, llm_client, background.value());
         if (!l3.ok()) {
             logging::Shutdown();
             return Fail("L3 memory: " + l3.status().message());
@@ -1107,17 +1102,12 @@ int main(int argc, char** argv) {
                      config.l3_memory.user_uuids.size());
         }
 
-        auto document_embedding = CreateDocumentEmbeddingProvider(config, embedding_model);
-        if (!document_embedding.ok()) {
-            logging::Shutdown();
-            return Fail("document embedding: " + document_embedding.status().message());
-        }
         auto document_llm_chunk_cache = CreateDocumentLlmChunkCache(config);
         if (!document_llm_chunk_cache.ok()) {
             logging::Shutdown();
             return Fail("document LLM chunk cache: " + document_llm_chunk_cache.status().message());
         }
-        auto document_semantic_cache = CreateDocumentSemanticCache(config, embedding_model);
+        auto document_semantic_cache = CreateDocumentSemanticCache(config, background.value());
         if (!document_semantic_cache.ok()) {
             logging::Shutdown();
             return Fail("document semantic cache: " + document_semantic_cache.status().message());
@@ -1169,7 +1159,7 @@ int main(int argc, char** argv) {
         dependencies.emotion_analyzer = std::move(emotion).value();
         dependencies.llm_client = llm_client;
         dependencies.async_llm_client = std::move(llm_bundle.async);
-        dependencies.document_embedding_provider = std::move(document_embedding).value();
+        dependencies.document_embedding_provider = std::make_shared<DocumentEmbeddingProvider>(background.value());
         dependencies.document_llm_chunk_cache = std::move(document_llm_chunk_cache).value();
         dependencies.document_semantic_cache = std::move(document_semantic_cache).value();
         dependencies.l0_memory_adapter = l0_bundle.adapter;

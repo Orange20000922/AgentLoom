@@ -8,6 +8,7 @@
 #include "semantic_cache_types.h"
 #include "result.h"
 #include "../vector/hf_tokenizer.h"
+#include "../vector/embedding_pipeline.h"
 #include "../storage/sqlite/sqlite_connection_pool.h"
 #include "../vector/onnx_text_embedding_model.h"
 #include <cstdint>
@@ -272,6 +273,7 @@ struct SemanticCachePipelineDeps {
     std::shared_ptr<vector::OnnxTextEmbeddingModel> embedding_model;
     std::shared_ptr<cache_vector::VectorIndexManager> index_manager;
     std::shared_ptr<storage::IVectorRepository> repository;
+    std::shared_ptr<vector::EmbeddingPipeline> text_pipeline;
 };
 
 

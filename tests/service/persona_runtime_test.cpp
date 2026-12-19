@@ -410,8 +410,10 @@ public:
     core::Result<EmotionAnalysis> Analyze(std::string_view,
                                           std::string_view,
                                           std::shared_ptr<const PersonalityConfig> = nullptr) override {
+        ++calls;
         return analysis_;
     }
+    std::atomic_int calls{0};
 
 private:
     EmotionAnalysis analysis_;
@@ -651,6 +653,104 @@ TEST(PersonaRuntimeTest, AsyncLlmReleasesWorkerAndPreservesPerSessionOrder) {
     llm_pool.Shutdown(true);
     io.Shutdown(true);
     compute.Shutdown(true);
+}
+
+TEST(PersonaRuntimeTest, EmotionPrefetchFreezesWhenDisabledAndDecaysOnCooldownWithoutTools) {
+    core::ThreadPool compute({1, 32, "prefetch-compute"});
+    core::ThreadPool io({1, 32, "prefetch-io"});
+    ASSERT_TRUE(compute.Start().ok());
+    ASSERT_TRUE(io.Start().ok());
+    SessionManager sessions(compute, io);
+    auto create = MakeSessionRequest();
+    create.emotion_state_config.noise_sigma = 0;
+    ASSERT_TRUE(sessions.CreateSession(create).ok());
+    auto emotion = std::make_shared<FixedEmotionAnalyzer>(MakeEmotion("joy", 0.9));
+    auto memory = std::make_shared<SemanticMemoryContextProvider>(std::make_shared<FakeSemanticCache>());
+    auto llm = std::make_shared<FakeLlmClient>();
+    PersonaRuntimeOptions options{.default_model = "test-model"};
+    options.max_model_tool_rounds = 0;
+    options.emotion_generation.default_generation.max_tokens = 8192;
+    options.emotion_prefetch.cooldown_turns = 1;
+    options.emotion_prefetch.keywords = {"开心"};
+    PersonaRuntime runtime(sessions, memory, emotion, llm, options);
+    auto turn = [&](bool enabled, std::string input, std::string expected) {
+        std::promise<core::Result<ChatResponse>> promise;
+        ChatRequest request;
+        request.session_id = create.session_id;
+        request.user_input = std::move(input);
+        ASSERT_TRUE(runtime.SubmitChat(std::move(request), [&promise](auto result) {
+            promise.set_value(std::move(result));
+        }, enabled).ok());
+        auto result = promise.get_future().get();
+        ASSERT_TRUE(result.ok()) << result.status().message();
+        EXPECT_EQ(result.value().user_emotion.emotion.primary, expected);
+        EXPECT_TRUE(result.value().tools_declared.empty());
+        EXPECT_TRUE(result.value().tool_calls.empty());
+        EXPECT_EQ(result.value().llm_calls.size(), 1u);
+        EXPECT_TRUE(llm->last_request.tools.empty());
+    };
+    auto snapshot = [&] { return sessions.GetSessionSnapshot(create.session_id).value().emotion_state; };
+    turn(false, "开心", "neutral");
+    EXPECT_EQ(emotion->calls.load(), 0);
+    EXPECT_EQ(snapshot().turn_count, 0);
+    turn(true, "开心", "joy");
+    EXPECT_EQ(emotion->calls.load(), 2);
+    auto stimulated = snapshot();
+    turn(false, "开心", "neutral");
+    EXPECT_EQ(snapshot().valence, stimulated.valence);
+    EXPECT_EQ(snapshot().arousal, stimulated.arousal);
+    turn(true, "开心", "neutral");
+    EXPECT_EQ(snapshot().turn_count, 2);
+    EXPECT_NE(snapshot().valence, stimulated.valence);
+    turn(true, "普通消息", "neutral");
+    EXPECT_EQ(emotion->calls.load(), 2);
+    EXPECT_EQ(snapshot().turn_count, 3);
+}
+
+TEST(PersonaRuntimeTest, PostTurnEmotionRejectsLateEvidenceWithoutSecondClockTick) {
+    core::ThreadPool compute({1, 32, "post-compute"});
+    core::ThreadPool io({1, 32, "post-io", std::make_shared<GatewaySessionAffinityScheduler>()});
+    ASSERT_TRUE(compute.Start().ok());
+    ASSERT_TRUE(io.Start().ok());
+    SessionManager sessions(compute, io);
+    ASSERT_TRUE(sessions.CreateSession(MakeSessionRequest()).ok());
+    auto memory = std::make_shared<SemanticMemoryContextProvider>(std::make_shared<FakeSemanticCache>());
+    auto emotion = std::make_shared<ManualAsyncEmotionAnalyzer>();
+    auto async_llm = std::make_shared<ManualAsyncLlmClient>();
+    PersonaRuntimeOptions options{.default_model = "test-model"};
+    options.emotion_prefetch.post_turn = true;
+    PersonaRuntime runtime(sessions, memory, emotion, std::make_shared<FakeLlmClient>(), options,
+        std::make_shared<agent::test::FixedAnswerCacheProvider>(), nullptr, nullptr,
+        core::LoggerAdapter::ForModule("test"), nullptr, async_llm);
+    for (int i = 0; i < 2; ++i) {
+        std::promise<core::Result<ChatResponse>> promise;
+        auto future = promise.get_future();
+        ChatRequest request;
+        request.session_id = "session-runtime";
+        request.user_input = "hello";
+        ASSERT_TRUE(runtime.SubmitChat(std::move(request), [&promise](auto result) {
+            promise.set_value(std::move(result));
+        }).ok());
+        ASSERT_TRUE(emotion->WaitForCount(2 * i + 1));
+        emotion->Complete(2 * i, MakeEmotion("neutral", 0));
+        ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+        ASSERT_TRUE(future.get().ok());
+        ASSERT_TRUE(emotion->WaitForCount(2 * i + 2));
+        // 等待唯一 compute worker 返回，确保手工回调发生在协程挂起之后。
+        std::promise<void> suspended;
+        ASSERT_TRUE(compute.Submit([&] { suspended.set_value(); }).ok());
+        suspended.get_future().wait();
+    }
+    auto state = [&] { return sessions.GetSessionSnapshot("session-runtime").value().emotion_state; };
+    auto before = state();
+    // 第二轮先完成，随后到达的第一轮不得覆盖新状态。
+    emotion->Complete(3, MakeEmotion("joy", 0.9));
+    auto after = state();
+    EXPECT_GT(after.valence, before.valence);
+    emotion->Complete(1, MakeEmotion("anger", 1));
+    EXPECT_EQ(state().valence, after.valence);
+    EXPECT_EQ(state().arousal, after.arousal);
+    EXPECT_EQ(state().turn_count, 2);
 }
 
 TEST(PersonaRuntimeTest, AsyncEmotionPrecedesMemoryAndReleasesTurnWorker) {

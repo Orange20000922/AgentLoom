@@ -36,6 +36,29 @@ service MultimodalInference {
 
   // 查询媒体执行进度；完成后可返回有序逐帧结果。
   rpc GetSkillMediaExecutionStatus(GetSkillMediaExecutionStatusRequest) returns (SkillMediaExecutionResponse);
+  rpc EmbedTexts(EmbedTextsRequest) returns (EmbedTextsResponse);
+}
+
+enum EmbedPriority {
+  EMBED_PRIORITY_UNSPECIFIED = 0;
+  EMBED_PRIORITY_ONLINE = 1;
+  EMBED_PRIORITY_BACKGROUND = 2;
+}
+
+message EmbedTextsRequest {
+  repeated string texts = 1;
+  EmbedPriority priority = 2;
+  string expected_space_id = 3;
+  string tenant_id = 4;
+}
+
+message EmbedTextsResponse {
+  repeated float embeddings = 1;
+  uint32 dimension = 2;
+  uint32 batch_size = 3;
+  string embedding_space_id = 4;
+  bool cache_hit_any = 5;
+  string error = 6;
 }
 
 message InferenceFrameIpcGrantRequest {

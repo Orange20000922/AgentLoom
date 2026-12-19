@@ -36,6 +36,14 @@ struct EmbeddingModelOptions {
     bool normalize = true;
     int expected_dimension = 0;
     bool require_token_type_ids = false;
+    std::string grpc_target;
+    std::string expected_space_id;
+    std::string tenant_id = "default";
+    std::string auth_token;
+    std::string auth_metadata_key = "x-agent-auth";
+    int deadline_ms = 2000;
+    std::string embedding_cache_redis_host;
+    int max_length = 512;
     bool batch_enabled = true;
     std::size_t batch_max_pending_requests = 1024;
     std::size_t batch_max_size = 16;
@@ -199,6 +207,13 @@ struct EmotionFusionConfigOptions {
     std::unordered_map<std::string, double> source_weights;
     std::unordered_map<std::string, double> label_reliability;
     std::vector<EmotionKeywordRuleConfigOptions> keyword_rules;
+};
+
+struct EmotionPrefetchConfigOptions {
+    std::vector<std::string> keywords;
+    std::size_t cooldown_turns = 0;
+    bool post_turn = false;
+    std::size_t max_pending = 32;
 };
 
 struct EmotionGenerationConfigOptions {
@@ -474,6 +489,7 @@ struct MultimodalServerOptions {
     EmotionAnalyzerConfigOptions emotion_analyzer;
     EmotionFusionConfigOptions emotion_fusion;
     EmotionGenerationConfigOptions emotion_generation;
+    EmotionPrefetchConfigOptions emotion_prefetch;
     L0MemoryConfigOptions l0_memory;
     DocumentLlmChunkCacheConfigOptions document_llm_chunk_cache;
     DocumentSemanticCacheConfigOptions document_semantic_cache;
@@ -560,6 +576,10 @@ PersonaGatewayServerOptionsT ToPersonaGatewayServerOptions(const MultimodalServe
     options.runtime.default_model = config.persona_gateway.runtime_default_model.empty()
         ? config.llm.model
         : config.persona_gateway.runtime_default_model;
+    options.runtime.emotion_prefetch.keywords = config.emotion_prefetch.keywords;
+    options.runtime.emotion_prefetch.cooldown_turns = config.emotion_prefetch.cooldown_turns;
+    options.runtime.emotion_prefetch.post_turn = config.emotion_prefetch.post_turn;
+    options.runtime.emotion_prefetch.max_pending = config.emotion_prefetch.max_pending;
     options.runtime.emotion_generation.default_generation.max_tokens =
         config.emotion_generation.max_tokens;
     options.runtime.emotion_generation.min_tokens = config.emotion_generation.min_tokens;
