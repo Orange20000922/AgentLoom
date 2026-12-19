@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../vector/turn_embedding_context.h"
+
 #include "logger_adapter.h"
 #include "persona_algorithm.h"
 #include "result.h"
@@ -51,6 +53,7 @@ struct ConversationTurn {
     std::optional<double> arousal;
     // 稳定回合标识，用于 L0 与近期历史跨来源去重；旧持久化记录可为空并回退到内容匹配。
     std::string turn_id;
+    std::shared_ptr<::vector::TurnEmbeddingContext> turn_embeddings;
 };
 
 struct SessionOptions {
@@ -145,11 +148,16 @@ struct SessionTurnSnapshot {
     SessionState state;
 };
 
+// 只在成功提交后派发；回写闭包由 SessionManager 构造，不暴露可变会话。
+using EmotionEvidenceSink = std::function<void(const EmotionInfo&)>;
+using PostTurnEmotion = std::function<void(core::ThreadPool&, EmotionEvidenceSink)>;
+
 struct SessionTurnCommit {
     std::string trace_id;
     ConversationTurn turn;
     EmotionStateTracker emotion_state;
     std::chrono::milliseconds latency{0};
+    PostTurnEmotion post_emotion;
 };
 
 struct SessionTurnReceipt {
@@ -274,6 +282,9 @@ private:
         // 排队中异步 Turn 的弱引用，受 mutex 保护；仅用于按 trace 出队取消。
         std::vector<std::weak_ptr<TurnOperation>> queued_turns;
     };
+
+    void DispatchPostEmotion(const std::shared_ptr<SessionSlot>& slot, std::string session_id,
+                             SessionTurnReceipt receipt, PostTurnEmotion post) noexcept;
 
     struct ResourceAccounting {
         std::atomic<std::size_t> resident_sessions{0};

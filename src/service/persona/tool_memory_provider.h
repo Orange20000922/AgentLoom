@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../vector/turn_embedding_context.h"
+
 #include "result.h"
 #include "vector_index_manager.h"
 #include "../../storage/vector/vector_metadata.h"
@@ -24,6 +26,7 @@ struct ToolMemoryQuery {
     std::string persona_id;
     std::string trace_id;
     std::string query;
+    std::shared_ptr<::vector::TurnEmbeddingContext> turn_embeddings;
 };
 
 struct ToolMemoryHit {
@@ -106,7 +109,7 @@ private:
 
     static std::string BuildPromptBlock(const std::vector<ToolMemoryHit>& hits);
     std::vector<ToolMemoryHit> RegexHits(std::string_view query) const;
-    core::Result<std::vector<ToolMemoryHit>> VectorHits(std::string_view query) const;
+    core::Result<std::vector<ToolMemoryHit>> VectorHits(const ToolMemoryQuery& request) const;
     core::Result<std::vector<ToolMemoryHit>> VectorHitsFromEmbedding(
         std::span<const float> embedding) const;
     ToolMemoryContext BuildContext(std::vector<ToolMemoryHit> hits) const;

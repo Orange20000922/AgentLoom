@@ -90,7 +90,7 @@ core::Result<ToolMemoryContext> VectorToolMemoryProvider::Query(const ToolMemory
         hits.insert(hits.end(), std::make_move_iterator(regex_hits.begin()), std::make_move_iterator(regex_hits.end()));
     }
     if (options_.enable_vector) {
-        auto vector_hits = VectorHits(request.query);
+        auto vector_hits = VectorHits(request);
         if (!vector_hits.ok()) {
             if (!hits.empty()) {
                 auto context = BuildContext(std::move(hits));
@@ -136,7 +136,8 @@ core::Status VectorToolMemoryProvider::QueryAsync(ToolMemoryQuery request,
         return core::Status::Error(core::ErrorCode::InvalidArgument,
                                    "tool memory query completion is required");
     }
-    if (!embedding_batch_ || !options_.enable_vector || request.query.empty()) {
+    if (!embedding_batch_ || !options_.enable_vector || request.query.empty() ||
+        (request.turn_embeddings && request.turn_embeddings->Find(embedding_pipeline_, request.query))) {
         completion(Query(request));
         return core::Status::Ok();
     }
@@ -147,7 +148,8 @@ core::Status VectorToolMemoryProvider::QueryAsync(ToolMemoryQuery request,
     embedding_request.user_uuid = request.user_uuid;
     embedding_request.trace_id = request.trace_id;
     embedding_request.text = request.query;
-    embedding_request.completion = [this, regex_hits = std::move(regex_hits),
+    embedding_request.completion = [this, context_state = request.turn_embeddings,
+                                    text = std::move(request.query), regex_hits = std::move(regex_hits),
                                     completion = std::move(completion)](
                                        core::Result<std::vector<float>> embedding) mutable {
         if (!embedding.ok()) {
@@ -159,6 +161,7 @@ core::Status VectorToolMemoryProvider::QueryAsync(ToolMemoryQuery request,
             else completion(embedding.status());
             return;
         }
+        if (context_state) context_state->Publish(embedding_pipeline_, text, embedding.value());
         auto vector_hits = VectorHitsFromEmbedding(embedding.value());
         if (!vector_hits.ok()) {
             if (!regex_hits.empty()) {
@@ -235,9 +238,15 @@ std::vector<ToolMemoryHit> VectorToolMemoryProvider::RegexHits(std::string_view 
     return hits;
 }
 
-core::Result<std::vector<ToolMemoryHit>> VectorToolMemoryProvider::VectorHits(std::string_view query) const {
+core::Result<std::vector<ToolMemoryHit>> VectorToolMemoryProvider::VectorHits(const ToolMemoryQuery& request) const {
+    const auto& query = request.query;
     if (query.empty() || !embedding_pipeline_ || !index_manager_ || !partition_registry_) {
         return std::vector<ToolMemoryHit>{};
+    }
+    // 命中只跳过编码，分区与 capability 过滤仍由 VectorHitsFromEmbedding 执行。
+    if (request.turn_embeddings) {
+        if (auto cached = request.turn_embeddings->Find(embedding_pipeline_, query))
+            return VectorHitsFromEmbedding(*cached);
     }
 
     vector_storage::PartitionKey key;
@@ -257,11 +266,7 @@ core::Result<std::vector<ToolMemoryHit>> VectorToolMemoryProvider::VectorHits(st
     if (!embedding.ok()) {
         return embedding.status();
     }
-    vector::IndexSearchOptions search_options;
-    search_options.top_k = static_cast<std::size_t>(std::max(1, options_.top_k));
-    search_options.include_forgotten = false;
-    search_options.memory_type = "capability";
-    search_options.min_score = static_cast<float>(options_.min_score);
+    if (request.turn_embeddings) request.turn_embeddings->Publish(embedding_pipeline_, query, embedding.value());
     return VectorHitsFromEmbedding(embedding.value());
 }
 

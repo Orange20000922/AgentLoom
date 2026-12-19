@@ -115,6 +115,48 @@ TEST(ConfigSectionSelectionTest, BuildsAndValidatesOnlySelectedSections) {
     EXPECT_THROW(server_config::ValidateOptions(options), std::runtime_error);
 }
 
+TEST(ConfigOptionParserTest, EmbeddingOnlyAndEmotionPrefetchSettings) {
+    auto embedding = Parse({"server", "--embedding-model", "model.onnx", "--embedding-tokenizer", "tok.json",
+                            "--embedding-intra-threads", "2", "--embedding-inter-threads", "1"});
+    EXPECT_TRUE(embedding.bert_model.empty());
+    EXPECT_EQ(embedding.embedding.intra_op_num_threads, 2);
+    EXPECT_TRUE(embedding.embedding.embedding_cache_redis_host.empty());
+    ScopedTempDirectory tmp("prefetch");
+    auto path = WriteFile(tmp.path() / "config.json", R"({
+        "embedding":{"embedding_cache_redis_host":"cache","max_length":128},
+        "emotion":{"generation":{"max_tokens":8192},
+                   "prefetch":{"keywords":["好"],"cooldown_turns":2,"post_turn":true,"max_pending":5}}
+    })");
+    auto options = Parse({"server", "--config", path.string(), "--bert-model", "bert.onnx"});
+    EXPECT_EQ(options.bert_model, "bert.onnx");
+    EXPECT_EQ(options.embedding.embedding_cache_redis_host, "cache");
+    EXPECT_EQ(options.embedding.max_length, 128);
+    EXPECT_EQ(options.emotion_generation.max_tokens, 8192);
+    EXPECT_TRUE(options.emotion_prefetch.post_turn);
+    EXPECT_EQ(options.emotion_prefetch.cooldown_turns, 2u);
+    EXPECT_EQ(options.emotion_prefetch.max_pending, 5u);
+    EXPECT_EQ(options.emotion_prefetch.keywords, std::vector<std::string>{"好"});
+}
+
+TEST(ConfigOptionParserTest, LoadsL0LimitsAndEmbeddingThreads) {
+    ScopedTempDirectory tmp("l0_limits");
+    const auto config_file = tmp.path() / "config.json";
+    WriteFile(config_file, R"({
+        "l0_memory":{"max_cached_records":100,"batch_records":8,
+                     "max_records_per_session":32,"max_records_per_owner":64,"batch_ttl_seconds":0},
+        "embedding":{"intra_op_num_threads":2,"inter_op_num_threads":1}
+    })");
+    auto options = Parse({"server", "--llm", "llm.gguf", "--config", config_file.string()});
+    EXPECT_EQ(options.l0_memory.max_cached_records, 100u);
+    EXPECT_EQ(options.l0_memory.batch_records, 8u);
+    EXPECT_EQ(options.l0_memory.max_records_per_session, 32u);
+    EXPECT_EQ(options.l0_memory.max_records_per_owner, 64u);
+    EXPECT_EQ(options.l0_memory.batch_ttl_seconds, 0u);
+    EXPECT_EQ(MultimodalServerOptions{}.l0_memory.batch_ttl_seconds, 604800u);
+    EXPECT_EQ(options.embedding.intra_op_num_threads, 2);
+    EXPECT_EQ(options.embedding.inter_op_num_threads, 1);
+}
+
 TEST(ConfigEmotionSectionTest, LoadsGenerationBudgetAndWeights) {
     ScopedTempDirectory tmp("emotion_generation_cfg");
     const auto config_file = tmp.path() / "config.json";
@@ -1250,5 +1292,22 @@ TEST(ConfigPersonaGatewaySectionTest, LoadsPerSourceBudgetsAndRejectsZeroLimit) 
     EXPECT_EQ(options.persona_gateway.runtime_context_budgets[1].max_bytes, 4096u);
     EXPECT_TRUE(options.persona_gateway.runtime_context_budgets[1].allow_drop_optional);
     WriteFile(path, R"({"persona_gateway":{"context_budgets":{"l3":{"max_bytes":0}}}})");
+    EXPECT_THROW(Parse({"server", "--llm", "llm.gguf", "--config", path.string()}), std::runtime_error);
+}
+
+TEST(ConfigEmbeddingSectionTest, AllowsOptionalExpectedSpaceIdForRemoteTarget) {
+    ScopedTempDirectory tmp("remote_embedding_optional_space");
+    const auto path = tmp.path() / "config.json";
+    WriteFile(path, R"({"embedding":{"grpc_target":"inference:50051","expected_dimension":384,"expected_space_id":""}})");
+    auto empty_space = Parse({"server", "--llm", "llm.gguf", "--config", path.string()});
+    EXPECT_EQ(empty_space.embedding.grpc_target, "inference:50051");
+    EXPECT_EQ(empty_space.embedding.expected_dimension, 384);
+    EXPECT_TRUE(empty_space.embedding.expected_space_id.empty());
+
+    WriteFile(path, R"({"embedding":{"grpc_target":"inference:50051","expected_dimension":384,"expected_space_id":"space-from-json"}})");
+    auto pinned = Parse({"server", "--llm", "llm.gguf", "--config", path.string()});
+    EXPECT_EQ(pinned.embedding.expected_space_id, "space-from-json");
+
+    WriteFile(path, R"({"embedding":{"grpc_target":"inference:50051","expected_dimension":0}})");
     EXPECT_THROW(Parse({"server", "--llm", "llm.gguf", "--config", path.string()}), std::runtime_error);
 }

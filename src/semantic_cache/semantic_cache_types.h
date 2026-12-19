@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../vector/turn_embedding_context.h"
+
 #include "result.h"
 
 #include <chrono>
@@ -47,6 +49,7 @@ struct CacheLookupRequest {
     bool has_image_reference = false;
 
     std::unordered_map<std::string, std::string> extra;
+    std::shared_ptr<::vector::TurnEmbeddingContext> turn_embeddings;
 };
 
 struct MemoryRecallRecord {

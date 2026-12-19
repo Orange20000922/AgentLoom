@@ -27,6 +27,8 @@ add_library(agent_agent_runtime STATIC
     src/service/persona/session_persistence_contracts.h
     src/service/persona/gateway_session_affinity_scheduler.cpp
     src/service/persona/gateway_session_affinity_scheduler.h
+    src/service/persona/emotion_prefetch_skill.h
+    src/service/persona/emotion_prefetch_skill.cpp
     src/service/persona/persona_runtime.cpp
     src/service/persona/persona_runtime_llm_async.cpp
     src/service/persona/persona_runtime_tools.cpp

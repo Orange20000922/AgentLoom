@@ -80,10 +80,13 @@ add_library(agent_vector STATIC
     src/vector/text_embedding_pooling.cpp
     src/vector/onnx_text_embedding_model.cpp
     src/vector/onnx_text_embedding_model.h
+    src/vector/grpc_text_embedding_model.cpp
+    src/vector/grpc_text_embedding_model.h
     src/vector/embedding_pipeline.cpp
     src/vector/embedding_pipeline.h
     src/vector/embedding_batch_coordinator.cpp
     src/vector/embedding_batch_coordinator.h
+    src/vector/turn_embedding_context.h
     src/vector/vector_index.h
     src/vector/exact_vector_index.cpp
     src/vector/exact_vector_index.h
@@ -102,6 +105,8 @@ target_include_directories(agent_vector PUBLIC
 )
 
 target_link_libraries(agent_vector PUBLIC
+    agent_grpc_runtime
+    multimodal_proto
     agent_core
     agent_bert_models
     agent_vector_storage

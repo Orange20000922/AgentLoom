@@ -1,4 +1,5 @@
 #include "embedding_batch_coordinator.h"
+#include "trace_context.h"
 
 #include <algorithm>
 #include <condition_variable>
@@ -18,6 +19,11 @@ namespace vector {
 EmbeddingPipelineBatchProvider::EmbeddingPipelineBatchProvider(
     std::shared_ptr<EmbeddingPipeline> pipeline)
     : pipeline_(std::move(pipeline)) {}
+
+void EmbeddingPipelineBatchProvider::StartBatch(std::span<const std::string_view> texts, Completion done) const {
+    if (pipeline_) pipeline_->StartBatch(texts, std::move(done));
+    else done(core::Status::Error(core::ErrorCode::FailedPrecondition, "embedding pipeline is missing"));
+}
 
 core::Result<EmbeddingBatch> EmbeddingPipelineBatchProvider::EncodeBatch(
     std::span<const std::string_view> texts) const {
@@ -95,6 +101,7 @@ struct EmbeddingBatchCoordinator::Impl final
         {
             std::lock_guard lock(mutex);
             stopping = true;
+            online_count = 0;
             while (!queue.empty()) {
                 pending.push_back(std::move(queue.front()));
                 queue.pop_front();
@@ -141,7 +148,9 @@ struct EmbeddingBatchCoordinator::Impl final
                 return core::Status::Error(core::ErrorCode::Cancelled,
                                            "embedding batch coordinator is stopping");
             }
-            if (queue.size() >= options.max_pending_requests) {
+            if (queue.size() >= options.max_pending_requests ||
+                (pending_request->request.background && options.max_pending_requests > 1 &&
+                 queue.size() + 1 == options.max_pending_requests)) {
                 rejected_requests.fetch_add(1, std::memory_order_relaxed);
                 return core::Status::Error(core::ErrorCode::ResourceExhausted,
                                            "embedding batch pending queue is full");
@@ -149,7 +158,12 @@ struct EmbeddingBatchCoordinator::Impl final
             auto& session = sessions[pending_request->request.session_id];
             pending_request->session_sequence = session.next_admission++;
             ++session.outstanding;
-            queue.push_back(std::move(pending_request));
+            // 两个 FIFO 段，共用总容量；为在线请求保留最后一个位置。
+            if (pending_request->request.background) {
+                queue.push_back(std::move(pending_request));
+            } else {
+                queue.insert(queue.begin() + online_count++, std::move(pending_request));
+            }
             submitted_requests.fetch_add(1, std::memory_order_relaxed);
         }
         condition.notify_one();
@@ -206,6 +220,7 @@ private:
                 }
 
                 const auto count = std::min(options.max_batch_size, queue.size());
+                online_count -= std::min(online_count, count);
                 batch.reserve(count);
                 for (std::size_t i = 0; i < count; ++i) {
                     batch.push_back(std::move(queue.front()));
@@ -241,58 +256,63 @@ private:
 
         auto self = shared_from_this();
         const auto status = compute_pool.Submit(
-            [self = std::move(self), batch = std::move(batch), texts = std::move(texts)](
+            [self = std::move(self), batch, texts = std::move(texts)](
                 core::ThreadPoolContext&) mutable -> core::Status {
                 const auto started = std::chrono::steady_clock::now();
-                core::Result<EmbeddingBatch> encoded = [&]() -> core::Result<EmbeddingBatch> {
-                    try {
-                        return self->provider->EncodeBatch(texts);
-                    } catch (const std::exception& exception) {
-                        return core::Status::Error(core::ErrorCode::InternalError, exception.what());
-                    } catch (...) {
-                        return core::Status::Error(core::ErrorCode::Unknown,
-                                                  "embedding batch provider threw an unknown exception");
-                    }
-                }();
-                self->total_model_time_us.fetch_add(static_cast<std::uint64_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - started).count()),
-                    std::memory_order_relaxed);
+                // 持有请求直到真正完成；RPC 返回前不占用 compute worker，仍计入 inflight 限额。
+                auto finish = [self, batch, started](core::Result<EmbeddingBatch> encoded) {
+                    self->total_model_time_us.fetch_add(static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - started).count()),
+                        std::memory_order_relaxed);
 
-                if (!encoded.ok()) {
-                    self->failed_requests.fetch_add(batch.size(), std::memory_order_relaxed);
-                    for (const auto& request : batch) {
-                        self->CompleteRequest(request, encoded.status());
+                    if (!encoded.ok()) {
+                        self->failed_requests.fetch_add(batch.size(), std::memory_order_relaxed);
+                        for (const auto& request : batch) {
+                            self->CompleteRequest(request, encoded.status());
+                        }
+                        self->BatchFinished();
+                        return;
+                    }
+                    const auto dimension = encoded.value().dimension;
+                    const auto expected_embeddings = dimension == 0 ||
+                            encoded.value().batch_size >
+                                std::numeric_limits<std::size_t>::max() / dimension
+                        ? 0
+                        : encoded.value().batch_size * dimension;
+                    if (encoded.value().batch_size != batch.size() ||
+                        dimension == 0 ||
+                        encoded.value().embeddings.size() != expected_embeddings) {
+                        const auto mismatch = core::Status::Error(
+                            core::ErrorCode::InternalError,
+                            "embedding batch provider returned an unexpected batch size");
+                        self->failed_requests.fetch_add(batch.size(), std::memory_order_relaxed);
+                        for (const auto& request : batch) {
+                            self->CompleteRequest(request, mismatch);
+                        }
+                        self->BatchFinished();
+                        return;
+                    }
+                    for (std::size_t index = 0; index < batch.size(); ++index) {
+                        const auto row = encoded.value().row(index);
+                        self->CompleteRequest(
+                            batch[index],
+                            std::vector<float>(row.begin(), row.end()));
                     }
                     self->BatchFinished();
-                    return encoded.status();
+                };
+                try {
+                    const auto& trace = batch.front()->request.trace_id;
+                    const bool same = !trace.empty() && std::all_of(batch.begin(), batch.end(),
+                        [&](const auto& row) { return row->request.trace_id == trace; });
+                    core::TraceContext context{same ? trace : core::GenerateTraceId(), {}, {}};
+                    core::TraceScope scope(context);
+                    self->provider->StartBatch(texts, finish);
+                } catch (const std::exception& exception) {
+                    finish(core::Status::Error(core::ErrorCode::InternalError, exception.what()));
+                } catch (...) {
+                    finish(core::Status::Error(core::ErrorCode::Unknown, "embedding provider threw"));
                 }
-                const auto dimension = encoded.value().dimension;
-                const auto expected_embeddings = dimension == 0 ||
-                        encoded.value().batch_size >
-                            std::numeric_limits<std::size_t>::max() / dimension
-                    ? 0
-                    : encoded.value().batch_size * dimension;
-                if (encoded.value().batch_size != batch.size() ||
-                    dimension == 0 ||
-                    encoded.value().embeddings.size() != expected_embeddings) {
-                    const auto mismatch = core::Status::Error(
-                        core::ErrorCode::InternalError,
-                        "embedding batch provider returned an unexpected batch size");
-                    self->failed_requests.fetch_add(batch.size(), std::memory_order_relaxed);
-                    for (const auto& request : batch) {
-                        self->CompleteRequest(request, mismatch);
-                    }
-                    self->BatchFinished();
-                    return mismatch;
-                }
-                for (std::size_t index = 0; index < batch.size(); ++index) {
-                    const auto row = encoded.value().row(index);
-                    self->CompleteRequest(
-                        batch[index],
-                        std::vector<float>(row.begin(), row.end()));
-                }
-                self->BatchFinished();
                 return core::Status::Ok();
             },
             {},
@@ -431,6 +451,7 @@ private:
     mutable std::mutex mutex;
     std::condition_variable condition;
     std::condition_variable drained;
+    std::size_t online_count = 0;
     std::deque<std::shared_ptr<PendingRequest>> queue;
     std::unordered_map<std::string, SessionOrderState> sessions;
     std::jthread dispatcher;

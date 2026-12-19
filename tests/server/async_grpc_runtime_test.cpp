@@ -1,4 +1,6 @@
 #include "async_emotion_grpc_service.h"
+#include "embedding_inference_service.h"
+#include "grpc_text_embedding_model.h"
 
 #include <grpcpp/create_channel.h>
 #include <grpcpp/security/credentials.h>
@@ -133,6 +135,133 @@ std::shared_ptr<grpc_runtime::AsyncGrpcRuntime> CreateRuntime(
     auto runtime = grpc_runtime::AsyncGrpcRuntime::Create(std::move(pool), std::move(options));
     EXPECT_TRUE(runtime.ok()) << runtime.status().message();
     return std::move(runtime).value();
+}
+
+// 只替换模型计算；真实 loopback、认证、批调度、协程客户端均参与闭环。
+class TestEmbeddingProvider final : public vector::IEmbeddingBatchProvider {
+public:
+    core::Result<vector::EmbeddingBatch> EncodeBatch(std::span<const std::string_view> texts) const override {
+        vector::EmbeddingBatch result{texts.size(), 2};
+        for (auto text : texts) {
+            if (text == "slow") std::this_thread::sleep_for(100ms);
+            result.embeddings.push_back(static_cast<float>(text.size()));
+            result.embeddings.push_back(1.0f);
+        }
+        return result;
+    }
+};
+
+TEST(AsyncGrpcRuntimeTest, EmbedTextsCoroutineRoundTripChecksSpaceShapeAuthAndDeadline) {
+    auto pool = StartedPool(2);
+    MultimodalServerOptions config;
+    config.auth.token = "test-token";
+    auto handler = std::make_shared<service::EmbeddingInferenceService>(config, *pool,
+        std::make_shared<TestEmbeddingProvider>(), "space-v1", 2);
+    ASSERT_TRUE(handler->Start().ok());
+    server::grpc_service::AsyncEmotionGrpcService service(CreateRuntime(pool), nullptr, nullptr, handler);
+    GrpcServerHarness harness(service);
+    vector::GrpcEmbeddingOptions options;
+    options.expected_space_id = "space-v1";
+    options.dimension = 2;
+    options.token = config.auth.token;
+    const std::string_view texts[]{"a", "bbb"};
+    for (auto priority : {multimodal_inference::EMBED_PRIORITY_ONLINE,
+                          multimodal_inference::EMBED_PRIORITY_BACKGROUND}) {
+        options.priority = priority;
+        auto client = std::make_shared<vector::GrpcTextEmbeddingModel>(harness.channel(), options);
+        auto result = client->EncodeAsync(texts, "trace-embedding").get();
+        ASSERT_TRUE(result.ok()) << result.status().message();
+        EXPECT_EQ(result.value().dimension, 2u);
+        EXPECT_EQ(result.value().batch_size, 2u);
+        EXPECT_EQ(result.value().embeddings, (std::vector<float>{1, 1, 3, 1}));
+        vector::EmbeddingPipeline pipeline(client);
+        auto single = pipeline.Encode("abcd");
+        ASSERT_TRUE(single.ok());
+        EXPECT_EQ(single.value().front(), 4.0f);
+    }
+    auto run = [&] { return vector::GrpcTextEmbeddingModel(harness.channel(), options).EncodeBatch(texts); };
+    options.dimension = 3;
+    EXPECT_EQ(run().status().code(), core::ErrorCode::DataLoss);
+    options.dimension = 2;
+    options.expected_space_id = "different";
+    EXPECT_EQ(run().status().code(), core::ErrorCode::FailedPrecondition);
+    options.expected_space_id = "space-v1";
+    options.token.clear();
+    EXPECT_EQ(run().status().code(), core::ErrorCode::PermissionDenied);
+    options.token = config.auth.token;
+    options.timeout = 10ms;
+    const std::string_view slow[]{"slow"};
+    auto timeout = vector::GrpcTextEmbeddingModel(harness.channel(), options).EncodeAsync(slow).get();
+    EXPECT_EQ(timeout.status().code(), core::ErrorCode::Timeout);
+}
+
+TEST(AsyncGrpcRuntimeTest, RemoteBatchReleasesOnlyWorkerAndBypassesUnreachableCache) {
+    // 客户端和服务端共用唯一 worker：若远程微批同步等待，服务端将无法接单。
+    auto pool = StartedPool(1);
+    MultimodalServerOptions config;
+    config.embedding.embedding_cache_redis_host = "127.0.0.256";
+    auto handler = std::make_shared<service::EmbeddingInferenceService>(config, *pool,
+        std::make_shared<TestEmbeddingProvider>(), "space", 2);
+    ASSERT_TRUE(handler->Start().ok());
+    server::grpc_service::AsyncEmotionGrpcService service(CreateRuntime(pool), nullptr, nullptr, handler);
+    GrpcServerHarness harness(service);
+    vector::GrpcEmbeddingOptions options;
+    options.expected_space_id = "space";
+    auto client = std::make_shared<vector::GrpcTextEmbeddingModel>(harness.channel(), options);
+    auto pipeline = std::make_shared<vector::EmbeddingPipeline>(client);
+    vector::EmbeddingBatchCoordinator coordinator(*pool,
+        std::make_shared<vector::EmbeddingPipelineBatchProvider>(pipeline));
+    ASSERT_TRUE(coordinator.Start().ok());
+    std::promise<core::Result<std::vector<float>>> promise;
+    auto future = promise.get_future();
+    ASSERT_TRUE(coordinator.Submit({.session_id = "session", .trace_id = "trace-one", .text = "abc",
+        .completion = [&](auto result) { promise.set_value(std::move(result)); }}).ok());
+    ASSERT_EQ(future.wait_for(3s), std::future_status::ready);
+    auto result = future.get();
+    ASSERT_TRUE(result.ok()) << result.status().message();
+    EXPECT_EQ(result.value(), (std::vector<float>{3, 1}));
+}
+
+TEST(AsyncGrpcRuntimeTest, RealMiniLmEmbeddingMatchesLocalPipeline) {
+    // 可选本地模型资产；缺失时明确跳过，不下载也不拉起容器。
+    auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() / "onnx_models/minilm";
+    if (!std::filesystem::exists(root / "model.onnx") || !std::filesystem::exists(root / "tokenizer.json"))
+        GTEST_SKIP() << "MiniLM assets unavailable";
+    auto pool = StartedPool(2);
+    MultimodalServerOptions config;
+    config.embedding.onnx_model_path = (root / "model.onnx").string();
+    config.embedding.tokenizer_path = (root / "tokenizer.json").string();
+    config.embedding.execution_provider = "cpu";
+    config.embedding.expected_dimension = 384;
+    config.embedding.intra_op_num_threads = 2;
+    auto loaded = service::EmbeddingInferenceService::Load(config, *pool);
+    ASSERT_TRUE(loaded.ok()) << loaded.status().message();
+    ASSERT_EQ(loaded.value()->SpaceId().size(), 64u);
+    server::grpc_service::AsyncEmotionGrpcService service(CreateRuntime(pool), nullptr, nullptr, loaded.value());
+    GrpcServerHarness harness(service);
+    vector::GrpcEmbeddingOptions options;
+    options.expected_space_id = loaded.value()->SpaceId();
+    options.dimension = 384;
+    vector::GrpcTextEmbeddingModel client(harness.channel(), options);
+    const std::string_view texts[]{"你好", "hello"};
+    auto result = client.EncodeBatch(texts);
+    ASSERT_TRUE(result.ok()) << result.status().message();
+    EXPECT_EQ(result.value().embeddings.size(), 768u);
+    auto tokenizer = vector::HfTokenizer::LoadFromFile(root / "tokenizer.json");
+    ASSERT_TRUE(tokenizer.ok());
+    vector::EmbeddingModelOptions local;
+    local.model_path = root / "model.onnx";
+    local.execution_provider = "cpu";
+    local.intra_op_num_threads = 2;
+    auto model = vector::OnnxTextEmbeddingModel::Load(local);
+    ASSERT_TRUE(model.ok());
+    vector::EmbeddingPipeline pipeline(std::make_shared<vector::HfTokenizer>(std::move(tokenizer).value()),
+        std::shared_ptr<vector::IEmbeddingModel>(std::move(model).value()));
+    auto reference = pipeline.EncodeBatch(texts);
+    ASSERT_TRUE(reference.ok());
+    ASSERT_EQ(reference.value().embeddings.size(), result.value().embeddings.size());
+    for (std::size_t i = 0; i < result.value().embeddings.size(); ++i)
+        EXPECT_NEAR(reference.value().embeddings[i], result.value().embeddings[i], 1e-5f);
 }
 
 TEST(AsyncGrpcRuntimeTest, RejectsInvalidRuntimeConfiguration) {

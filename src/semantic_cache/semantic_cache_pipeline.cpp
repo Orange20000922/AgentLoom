@@ -1,5 +1,6 @@
 #include "semantic_cache_pipeline.h"
 #include "redis_connection_pool.h"
+#include "../core/logger_adapter.h"
 #include "../storage/sqlite/sqlite_statement.h"
 #include "../storage/sqlite/sqlite_transaction.h"
 #include <algorithm>
@@ -12,6 +13,12 @@
 namespace agent::semantic_cache {
 
 namespace {
+// 同一 owner 的多个会话共用容量，写入、晋升与淘汰需串行。固定分片避免锁表随用户数增长。
+std::mutex& OwnerWriteMutex(const L0SessionKey& key) {
+    static std::array<std::mutex, 64> locks;
+    return locks[std::hash<std::string>{}(key.user_id) % locks.size()];
+}
+
 // Per-thread RNG for batch sampling. Seeded once per thread on first use.
 // Uniform sampling matches the L0 "unbiased subset of full history" assumption
 // better than strict LRU rotation for context-selection workloads.
@@ -105,6 +112,12 @@ core::Status ReadStringMap(const char*& p,
 core::Result<std::vector<float>> EncodeText(const SemanticCachePipelineOptions& options,
                                             const SemanticCachePipelineDeps& deps,
                                             std::string_view text) {
+    if (deps.text_pipeline) {
+        auto row = deps.text_pipeline->Encode(text);
+        if (row.ok() && row.value().size() != kExpectedEmbeddingDim)
+            return core::Status::Error(core::ErrorCode::InvalidArgument, "semantic cache embedding shape mismatch");
+        return row;
+    }
     if (!deps.tokenizer || !deps.embedding_model) {
         return core::Status::Error(core::ErrorCode::FailedPrecondition,
                                    "semantic cache tokenizer and embedding model are required");
@@ -505,8 +518,10 @@ cache_vector::VectorIndexManager::VectorIndexManager(
     L0SessionKey session_key,
     std::shared_ptr<RedisConnectionPool> redis_pool,
     std::shared_ptr<IL0SessionBatchMetadataStore> metadata_store,
-    std::size_t max_cached_records)
-    : max_cached_records_(max_cached_records),
+    std::size_t max_cached_records,
+    L0BatchLimits limits)
+    : max_cached_records_(std::max<std::size_t>(1, limits.batch_records ? limits.batch_records : max_cached_records)),
+      limits_(limits),
       session_key_(std::move(session_key)),
       session_scoped_key_(true),
       user_uuid_(session_key_.user_id),
@@ -514,6 +529,9 @@ cache_vector::VectorIndexManager::VectorIndexManager(
       metadata_store_(std::move(metadata_store)),
       active_timestamp_(0),
       active_count_(0) {
+    for (auto cap : {limits.max_records_per_session, limits.max_records_per_owner}) {
+        if (cap) max_cached_records_ = std::min(max_cached_records_, cap);
+    }
     initialization_status_ = metadata_store_
         ? core::Status::Ok()
         : core::Status::Error(core::ErrorCode::FailedPrecondition, "L0 metadata store is missing");
@@ -604,6 +622,12 @@ core::Status cache_vector::VectorIndexManager::AddRecord(const storage::CacheRec
     if (!initialization_status_.ok()) {
         return initialization_status_;
     }
+    if (metadata_store_) {
+        std::lock_guard lock(OwnerWriteMutex(session_key_));
+        auto status = AppendSessionRecord(record);
+        if (!status.ok()) core::LoggerAdapter::ForModule("l0").error("L0 append failed: {}", status.message());
+        return status;
+    }
     if (active_timestamp_ == 0) {
         active_timestamp_ = NowUnixMs();
     }
@@ -630,11 +654,148 @@ core::Status cache_vector::VectorIndexManager::AddRecord(const storage::CacheRec
     return core::Status::Ok();
 }
 
+core::Status cache_vector::VectorIndexManager::AppendSessionRecord(const storage::CacheRecord& record) {
+    if (!redis_pool_) return core::Status::Error(core::ErrorCode::FailedPrecondition, "L0 Redis unavailable");
+    // 其他会话可能触发过 owner 淘汰，不能把本对象的旧快照写回 SQLite。
+    if (auto status = LoadActiveBatch(); !status.ok()) return status;
+    if (active_count_ >= max_cached_records_) {
+        if (auto status = LoadTimestampIndex(); !status.ok()) return status;
+        if (auto status = PromoteBatchToIndex(); !status.ok()) return status;
+    }
+    const auto serialized = SerializeCacheRecord(record);
+    if (active_timestamp_) {
+        auto count = redis_pool_->AppendBatchRecord(BuildBatchKey(active_timestamp_), serialized, false, 0);
+        if (!count.ok()) return count.status();
+        active_count_ = count.value();
+        if (!active_count_) {
+            if (auto status = metadata_store_->DeleteBatch(session_key_, active_timestamp_); !status.ok()) return status;
+            active_timestamp_ = 0;
+        }
+    }
+    const bool creating = !active_timestamp_;
+    if (creating) {
+        if (auto status = LoadTimestampIndex(); !status.ok()) return status;
+        // 同一毫秒内连续轮转也必须使用不同 key，重启后同样参考已落盘的批次。
+        auto timestamp = NowUnixMs();
+        if (!timestamp_index_.empty()) timestamp = std::max(timestamp, timestamp_index_.back() + 1);
+        auto count = redis_pool_->AppendBatchRecord(BuildBatchKey(timestamp), serialized, true, limits_.batch_ttl_seconds);
+        if (!count.ok()) return count.status();
+        active_timestamp_ = timestamp;
+        active_count_ = count.value();
+    }
+    const auto writing = active_timestamp_;
+    if (auto status = SaveActiveBatch(); !status.ok()) {
+        if (creating) {
+            auto rollback = redis_pool_->Del({BuildBatchKey(writing)});
+            if (!rollback.ok()) return rollback.status();
+        }
+        return status;
+    }
+    if (active_count_ >= max_cached_records_) {
+        if (!creating) {
+            if (auto status = LoadTimestampIndex(); !status.ok()) return status;
+        }
+        if (auto status = PromoteBatchToIndex(); !status.ok()) return status;
+    }
+    if (creating || limits_.max_records_per_session || limits_.max_records_per_owner)
+        return PruneOwner(writing);
+    return core::Status::Ok();
+}
+
+core::Status cache_vector::VectorIndexManager::CleanupBatches() {
+    if (!initialization_status_.ok()) return initialization_status_;
+    if (!metadata_store_ || !redis_pool_) return core::Status::Error(
+        core::ErrorCode::FailedPrecondition, "cleanup requires session metadata and Redis");
+    std::lock_guard lock(OwnerWriteMutex(session_key_));
+    return PruneOwner(0);
+}
+
+core::Status cache_vector::VectorIndexManager::PruneOwner(std::int64_t writing) {
+    auto listed = metadata_store_->ListOwnerBatches(session_key_);
+    if (!listed.ok()) {
+        if (listed.status().code() != core::ErrorCode::Unimplemented || limits_.max_records_per_owner)
+            return listed.status();
+        if (auto status = LoadTimestampIndex(); !status.ok()) return status;
+        if (auto status = LoadActiveBatch(); !status.ok()) return status;
+        std::vector<L0BatchId> local;
+        for (auto ts : timestamp_index_) local.push_back({session_key_, ts, false});
+        if (active_timestamp_) local.push_back({session_key_, active_timestamp_, true});
+        listed = std::move(local);
+    }
+    // 不读取 payload，也不靠批次阈值估算历史批次大小；HLEN 为零即为孤立元数据。
+    const auto& batches = listed.value();
+    std::vector<std::string> keys;
+    for (const auto& batch : batches) keys.push_back(BuildL0BatchKey(batch.key, batch.timestamp));
+    auto lengths = redis_pool_->HashLengths(keys);
+    if (!lengths.ok()) return lengths.status();
+    auto& counts = lengths.value();
+    std::size_t owner = 0, session = 0;
+    auto remove = [&](std::size_t i) -> core::Status {
+        const auto& batch = batches[i];
+        if (counts[i]) {
+            if (batch.active) {
+                // 只剩未满批次时先封批，DEL 失败也能从索引重新发现它。
+                auto index = metadata_store_->LoadTimestampIndex(batch.key);
+                if (!index.ok()) return index.status();
+                index.value().push_back(batch.timestamp);
+                auto saved = metadata_store_->ReplaceTimestampIndex(batch.key, index.value());
+                if (!saved.ok()) return saved;
+                if (auto status = metadata_store_->ClearActiveBatch(batch.key); !status.ok()) return status;
+            }
+            auto deleted = redis_pool_->Del({keys[i]});
+            if (!deleted.ok()) return deleted.status();
+            owner -= counts[i];
+            if (batch.key == session_key_) session -= counts[i];
+            counts[i] = 0;
+        }
+        auto status = metadata_store_->DeleteBatch(batch.key, batch.timestamp);
+        if (!status.ok()) return status;
+        if (batch.key == session_key_) {
+            std::erase(timestamp_index_, batch.timestamp);
+            std::erase(backpack_timestamps_, batch.timestamp);
+            if (active_timestamp_ == batch.timestamp) {
+                active_timestamp_ = 0;
+                active_count_ = 0;
+            }
+        }
+        return core::Status::Ok();
+    };
+    for (std::size_t i = 0; i < batches.size(); ++i) {
+        if (!counts[i]) {
+            if (auto status = remove(i); !status.ok()) return status;
+        }
+        owner += counts[i];
+        if (batches[i].key == session_key_) session += counts[i];
+    }
+    // 先收敛本会话，再收敛 owner。优先淘汰已封批次；若全是未满的旧会话，
+    // 在 owner 写锁内结束其活跃期，避免大量短会话绕过硬上限。当前写入批次不参与。
+    for (bool local : {true, false}) {
+        const auto cap = local ? limits_.max_records_per_session : limits_.max_records_per_owner;
+        const auto& total = local ? session : owner;
+        if (!cap || total <= cap) continue;
+        for (bool active : {false, true}) {
+            for (std::size_t i = 0; i < batches.size() && total > cap; ++i) {
+                const auto& batch = batches[i];
+                if (!counts[i] || batch.active != active || (local && batch.key != session_key_)) continue;
+                if (batch.key == session_key_ && batch.timestamp == writing) continue;
+                if (auto status = remove(i); !status.ok()) return status;
+            }
+        }
+    }
+    return core::Status::Ok();
+}
+
 core::Status cache_vector::VectorIndexManager::Store(const std::vector<storage::CacheRecord>& records) {
     if (!initialization_status_.ok()) {
         return initialization_status_;
     }
     if (records.empty()) {
+        return core::Status::Ok();
+    }
+    if (metadata_store_) {
+        for (const auto& record : records) {
+            if (auto status = AddRecord(record); !status.ok()) return status;
+        }
         return core::Status::Ok();
     }
 

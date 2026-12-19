@@ -43,6 +43,10 @@ public:
 
     /// HSET key field value. Returns true if field is new, false if updated.
     core::Result<bool> HSet(const std::string& key, const std::string& field, const std::string& value);
+    // 原子追加，只有新建的哈希才设置过期时间；返回 0 表示旧批次已过期。
+    core::Result<std::size_t> AppendBatchRecord(const std::string& key, const std::string& value,
+                                                bool creating, std::size_t ttl_seconds);
+    core::Result<std::vector<std::size_t>> HashLengths(const std::vector<std::string>& keys);
 
     /// HSET multiple fields via pipeline. Returns number of new fields created.
     core::Result<long long> HMSet(const std::string& key, const std::unordered_map<std::string, std::string>& field_values);

@@ -31,6 +31,10 @@ struct L0MemoryCacheAdapterOptions {
     std::int64_t max_age_seconds = 604800;
     // Adapter 内部防止单次 L0 payload 造成无界内存/传输占用，单位为字节。
     std::size_t max_payload_bytes = 64 * 1024;
+    std::size_t batch_records = 0;
+    std::size_t max_records_per_session = 0;
+    std::size_t max_records_per_owner = 0;
+    std::size_t batch_ttl_seconds = 604800;
 };
 
 // 无 I/O 的召回装配：复用实际 adapter 的隔离、去重和预算规则，便于确定性验证。

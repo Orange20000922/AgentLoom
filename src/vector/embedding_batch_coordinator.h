@@ -17,19 +17,11 @@
 
 namespace vector {
 
-/// 可替换的批量 embedding 执行边界，便于单元测试和未来接入其他推理后端。
-class IEmbeddingBatchProvider {
-public:
-    virtual ~IEmbeddingBatchProvider() = default;
-
-    virtual core::Result<EmbeddingBatch> EncodeBatch(
-        std::span<const std::string_view> texts) const = 0;
-};
-
 class EmbeddingPipelineBatchProvider final : public IEmbeddingBatchProvider {
 public:
     explicit EmbeddingPipelineBatchProvider(std::shared_ptr<EmbeddingPipeline> pipeline);
 
+    void StartBatch(std::span<const std::string_view> texts, Completion done) const override;
     core::Result<EmbeddingBatch> EncodeBatch(
         std::span<const std::string_view> texts) const override;
 
@@ -53,6 +45,7 @@ struct EmbeddingBatchRequest {
     std::string trace_id;
     std::string text;
     std::function<void(core::Result<std::vector<float>>)> completion;
+    bool background = false;
 };
 
 struct EmbeddingBatchCoordinatorSnapshot {

@@ -71,6 +71,8 @@ SemanticMemoryContextProvider::SemanticMemoryContextProvider(
 core::Result<RecalledContext> SemanticMemoryContextProvider::BuildContext(
     const MemoryContextRequest& request) {
     RecalledContext context;
+    context.turn_embeddings = request.turn_embeddings
+        ? request.turn_embeddings : std::make_shared<::vector::TurnEmbeddingContext>();
     const auto recent_limit = request.max_recent_turns == 0
         ? options_.max_recent_turns
         : request.max_recent_turns;
@@ -78,6 +80,7 @@ core::Result<RecalledContext> SemanticMemoryContextProvider::BuildContext(
     std::vector<std::string> sections;
     if (l0_cache_) {
         semantic_cache::CacheLookupRequest lookup;
+        lookup.turn_embeddings = context.turn_embeddings;
         lookup.text = request.query;
         lookup.scope = semantic_cache::CacheScope::User;
         lookup.answer_type = semantic_cache::AnswerType::Personalized;
@@ -105,8 +108,8 @@ core::Result<RecalledContext> SemanticMemoryContextProvider::BuildContext(
         }
     }
     if (l3_memory_) {
-        auto facts = l3_memory_->SearchFacts(
-            {request.tenant_id, request.user_uuid}, request.query, options_.l3_top_k);
+        auto facts = l3_memory_->SearchFactsForTurn(
+            {request.tenant_id, request.user_uuid}, request.query, options_.l3_top_k, context.turn_embeddings);
         if (!facts.ok()) {
             return facts.status();
         }
@@ -136,6 +139,8 @@ core::Status SemanticMemoryContextProvider::BuildContextAsync(
                                    "memory context completion is required");
     }
     RecalledContext context;
+    if (!request.turn_embeddings) request.turn_embeddings = std::make_shared<::vector::TurnEmbeddingContext>();
+    context.turn_embeddings = request.turn_embeddings;
     const auto recent_limit = request.max_recent_turns == 0
         ? options_.max_recent_turns
         : request.max_recent_turns;
@@ -154,8 +159,8 @@ core::Status SemanticMemoryContextProvider::BuildContextAsync(
                 sections.push_back(std::move(value.system_context));
             }
             if (l3_memory) {
-                auto facts = l3_memory->SearchFacts(
-                    {tenant_id, user_uuid}, query, l3_top_k);
+                auto facts = l3_memory->SearchFactsForTurn(
+                    {tenant_id, user_uuid}, query, l3_top_k, value.turn_embeddings);
                 if (!facts.ok()) {
                     completion_state->TryComplete(facts.status());
                     return;
@@ -202,6 +207,7 @@ core::Status SemanticMemoryContextProvider::BuildContextAsync(
     auto async_l0 = std::dynamic_pointer_cast<semantic_cache::IAsyncSemanticCache>(l0_cache_);
     if (!async_l0) {
         MemoryContextRequest sync_request;
+        sync_request.turn_embeddings = request.turn_embeddings;
         sync_request.session_id = request.session_id;
         sync_request.tenant_id = request.tenant_id;
         sync_request.user_uuid = request.user_uuid;
@@ -214,6 +220,7 @@ core::Status SemanticMemoryContextProvider::BuildContextAsync(
         return core::Status::Ok();
     }
     semantic_cache::CacheLookupRequest lookup;
+    lookup.turn_embeddings = request.turn_embeddings;
     lookup.text = request.query;
     lookup.scope = semantic_cache::CacheScope::User;
     lookup.answer_type = semantic_cache::AnswerType::Personalized;
@@ -288,6 +295,7 @@ core::Status SemanticMemoryContextProvider::AdmitTurnAsync(
             "asynchronous L0 memory admission is not supported");
     }
     semantic_cache::CacheStoreRequest store;
+    store.origin.turn_embeddings = turn.turn_embeddings;
     store.origin.text = turn.user_input;
     store.origin.scope = semantic_cache::CacheScope::User;
     store.origin.answer_type = semantic_cache::AnswerType::Personalized;
@@ -368,6 +376,7 @@ core::Status SemanticMemoryContextProvider::AdmitTurn(std::string_view session_i
 
     const memory::MemoryOwner owner{std::string(tenant_id), std::string(user_uuid)};
     semantic_cache::CacheStoreRequest store;
+    store.origin.turn_embeddings = turn.turn_embeddings;
     store.origin.text = turn.user_input;
     store.origin.scope = semantic_cache::CacheScope::User;
     store.origin.answer_type = semantic_cache::AnswerType::Personalized;

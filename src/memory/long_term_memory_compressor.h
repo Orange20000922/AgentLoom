@@ -189,6 +189,12 @@ public:
         int top_k = 5
     );
 
+    core::Result<std::vector<vector_storage::EntryRecord>> SearchFactsWithEmbedding(
+        const MemoryOwner& owner, std::span<const float> embedding, int top_k = 5);
+    core::Result<std::vector<vector_storage::EntryRecord>> SearchFactsForTurn(
+        const MemoryOwner& owner, const std::string& query, int top_k,
+        const std::shared_ptr<::vector::TurnEmbeddingContext>& turn);
+
     /// Return all tenant/user owners registered through this compressor.
     /// This is the source of truth for maintenance tasks.
     core::Result<std::vector<MemoryOwner>> GetRegisteredOwners();
@@ -199,6 +205,9 @@ public:
 private:
     explicit LongTermMemoryCompressor(LongTermMemoryCompressorOptions options);
 
+    core::Result<std::vector<vector_storage::EntryRecord>> SearchPartition(
+        const MemoryOwner& owner, std::span<const float> embedding, int top_k,
+        std::string_view query, const std::shared_ptr<::vector::TurnEmbeddingContext>& turn);
     core::Result<int64_t> EnsureUserPartition(const MemoryOwner& owner);
     core::Status EnsureRegistrySchema() const;
 

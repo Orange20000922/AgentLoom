@@ -1,4 +1,9 @@
 #include "persona_runtime.h"
+#include "gateway_session_affinity_scheduler.h"
+#include "l0_memory_cache_adapter.h"
+#include "../../src/storage/vector/sqlite_vector_repository.h"
+#include <filesystem>
+#include <fstream>
 
 #include <gtest/gtest.h>
 
@@ -21,6 +26,155 @@ using agent::service::persona::AsyncMemoryContextRequest;
 using agent::service::persona::ConversationTurn;
 using agent::service::persona::RecalledContext;
 using agent::service::persona::SemanticMemoryContextProvider;
+
+class CountingEmbedding final : public vector::IEmbeddingModel {
+public:
+    mutable std::atomic<std::size_t> rows{0};
+    std::size_t Dimension() const noexcept override { return agent::semantic_cache::kExpectedEmbeddingDim; }
+    vector::PoolingStrategy Pooling() const noexcept override { return vector::PoolingStrategy::Mean; }
+    bool Normalized() const noexcept override { return true; }
+    core::Result<vector::EmbeddingBatch> Embed(const vector::TokenizedBatch& batch) const override {
+        rows += batch.batch_size;
+        std::vector<float> values(batch.batch_size * Dimension());
+        for (std::size_t i = 0; i < batch.batch_size; ++i) values[i * Dimension()] = 1;
+        return vector::EmbeddingBatch{batch.batch_size, Dimension(), std::move(values)};
+    }
+};
+
+class TurnTestLlm final : public agent::llm::ILlmClient, public agent::llm::IAsyncLlmClient {
+    struct Operation final : agent::llm::IAsyncLlmOperation {
+        void Cancel() noexcept override {}
+    };
+public:
+    core::Result<agent::llm::ChatCompletionResponse> Complete(const agent::llm::ChatCompletionRequest&) override {
+        agent::llm::ChatCompletionResponse response;
+        response.content = "answer";
+        return response;
+    }
+    core::Result<std::shared_ptr<agent::llm::IAsyncLlmOperation>> CompleteAsync(
+        agent::llm::ChatCompletionRequest request, Callback callback) override {
+        callback(Complete(request));
+        return std::shared_ptr<agent::llm::IAsyncLlmOperation>(std::make_shared<Operation>());
+    }
+};
+
+TEST(SemanticMemoryContextProviderTest, AsyncTurnEncodesOnceAcrossL0L3L4AndAdmission) {
+    using namespace agent::service::persona;
+    using namespace agent::semantic_cache;
+    auto redis = std::make_shared<RedisConnectionPool>(RedisPoolOptions{.port = "5000"});
+    if (auto status = redis->Start(); !status.ok()) GTEST_SKIP() << status.message();
+    const auto id = "turn-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto path = std::filesystem::temp_directory_path() / id;
+    const auto tokenizer_path = path.string() + ".json";
+    // 最小词表仍走真实分词器，计数以模型实际处理的行数为准。
+    std::ofstream(tokenizer_path, std::ios::binary)
+        << R"({"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"query":1},"unk_token":"[UNK]"}})";
+    auto tokenizer = vector::HfTokenizer::LoadFromFile(tokenizer_path);
+    std::filesystem::remove(tokenizer_path);
+    ASSERT_TRUE(tokenizer.ok()) << tokenizer.status().message();
+    auto model = std::make_shared<CountingEmbedding>();
+    auto pipeline = std::make_shared<vector::EmbeddingPipeline>(
+        std::make_shared<vector::HfTokenizer>(std::move(tokenizer).value()), model);
+    auto pool = std::make_shared<storage::sqlite::SqliteConnectionPool>(
+        storage::sqlite::SqliteConnectionPoolOptions{.path = path.string()});
+    ASSERT_TRUE(pool->Start().ok());
+    auto repo = std::make_shared<agent::vector_storage::SqliteVectorRepository>(pool);
+    ASSERT_TRUE(repo->EnsureSchema().ok());
+    auto collection = repo->EnsureCollection({"turn", "model", "tokens", "mean", "l2", model->Dimension(), "1", "1"});
+    ASSERT_TRUE(collection.ok()) << collection.status().message();
+    auto partitions = std::make_shared<agent::vector_storage::PartitionRegistry>(repo);
+    auto index = std::make_shared<agent::vector::VectorIndexManager>(
+        repo, partitions, model->Dimension(), agent::vector::IndexManagerOptions{});
+    for (bool fact : {true, false}) {
+        auto partition = partitions->Resolve({collection.value(), fact ? "default" : "", fact ? id : "", fact ? "L3" : "L4"});
+        ASSERT_TRUE(partition.ok());
+        agent::vector_storage::EntryRecord entry;
+        entry.partition_id = partition.value();
+        entry.cache_key = entry.memory_hash = fact ? "fact" : "tool";
+        entry.memory_type = fact ? "fact" : "capability";
+        entry.payload = fact ? "remember this" : "tool instruction";
+        entry.vector.resize(model->Dimension());
+        entry.vector.front() = 1;
+        auto inserted = repo->InsertEntry(std::move(entry));
+        ASSERT_TRUE(inserted.ok()) << inserted.status().message();
+    }
+    auto llm = std::make_shared<TurnTestLlm>();
+    agent::memory::LongTermMemoryCompressorOptions options;
+    options.redis_pool = redis;
+    options.llm_client = llm;
+    options.vector_repo = repo;
+    options.partition_registry = partitions;
+    options.index_manager = index;
+    options.embedding_pipeline = pipeline;
+    options.collection_id = collection.value();
+    auto compressor = agent::memory::LongTermMemoryCompressor::Create(std::move(options));
+    ASSERT_TRUE(compressor.ok()) << compressor.status().message();
+    std::shared_ptr<agent::memory::LongTermMemoryCompressor> l3 = std::move(compressor).value();
+    auto empty = l3->SearchFacts({"default", "empty"}, "query");
+    ASSERT_TRUE(empty.ok() && empty.value().empty());
+    EXPECT_EQ(model->rows.load(), 0u);
+
+    core::ThreadPool compute({1, 32, "turn-compute"});
+    core::ThreadPool io({1, 32, "turn-io", std::make_shared<GatewaySessionAffinityScheduler>()});
+    core::ThreadPool calls({1, 32, "turn-llm", std::make_shared<GatewaySessionAffinityScheduler>()});
+    ASSERT_TRUE(compute.Start().ok() && io.Start().ok() && calls.Start().ok());
+    auto metadata = std::make_shared<SqliteL0SessionBatchMetadataStore>(pool);
+    auto cache = std::make_shared<L0MemoryCacheAdapter>(pipeline, redis, metadata, 100);
+    ASSERT_TRUE(cache->ConfigureBatching(compute, io).ok());
+    ASSERT_TRUE(cache->StartBatching().ok());
+    auto memory = std::make_shared<SemanticMemoryContextProvider>(cache, l3);
+    memory->ConfigureBlockingPool(io);
+    auto tools = std::make_shared<VectorToolMemoryProvider>(pipeline, index, partitions,
+        VectorToolMemoryProviderOptions{.collection_id = collection.value()});
+    ASSERT_TRUE(tools->ConfigureAsync(compute, io).ok());
+    ASSERT_TRUE(tools->StartAsync().ok());
+    SessionManager sessions(compute, io, {}, core::LoggerAdapter::ForModule("service"), &calls);
+    CreateSessionRequest session;
+    session.user_uuid = session.session_id = id;
+    session.persona_id = "persona";
+    session.personality.name = "test";
+    session.personality.description = "test persona";
+    ASSERT_TRUE(sessions.CreateSession(std::move(session)).ok());
+    PersonaRuntime runtime(sessions, memory, std::make_shared<NeutralEmotionAnalyzer>(), llm,
+        PersonaRuntimeOptions{.default_model = "test"}, nullptr, tools, nullptr,
+        core::LoggerAdapter::ForModule("service"), nullptr, llm);
+    auto done = std::make_shared<std::promise<core::Result<ChatResponse>>>();
+    auto future = done->get_future();
+    ASSERT_TRUE(runtime.SubmitChat({id, "query", "trace"},
+        [done](auto result) { done->set_value(std::move(result)); }).ok());
+    ASSERT_EQ(future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    auto result = future.get();
+    ASSERT_TRUE(result.ok()) << result.status().message();
+    EXPECT_TRUE(result.value().l3_hit);
+    EXPECT_TRUE(result.value().l4_hit);
+    EXPECT_EQ(model->rows.load(), 1u);
+    auto keys = redis->Scan(BuildL0BatchScanPattern({"default", id, id}));
+    ASSERT_EQ(keys.value().size(), 1u);
+    EXPECT_EQ(redis->HGetAll(keys.value().front()).value().size(), 1u);
+
+    using State = vector::TurnEmbeddingContext;
+    auto state = std::make_shared<State>();
+    state->Publish(pipeline, "answer", {2.f}, State::Slot::AgentResponse);
+    state->Publish(pipeline, "query", {1.f});
+    EXPECT_FALSE(state->Find(pipeline, "answer"));
+    EXPECT_FALSE(state->Find(std::make_shared<vector::EmbeddingPipeline>(*pipeline), "query"));
+    ToolMemoryQuery changed{id, id, "persona", "trace", "changed", state};
+    ASSERT_TRUE(tools->Query(changed).ok());
+    EXPECT_EQ(model->rows.load(), 2u);
+    EXPECT_TRUE(state->Find(pipeline, "changed"));
+    auto reply = state->Find(pipeline, "answer", State::Slot::AgentResponse);
+    ASSERT_TRUE(reply);
+    EXPECT_EQ(reply->front(), 2.f);
+    sessions.CloseSession(id);
+    tools->ShutdownAsync();
+    cache->ShutdownBatching();
+    calls.Shutdown(true);
+    io.Shutdown(true);
+    compute.Shutdown(true);
+    EXPECT_TRUE(redis->Del(keys.value()).ok());
+    pool->Close();
+    std::filesystem::remove(path);
+}
 
 class ManualAsyncSemanticCache final
     : public agent::semantic_cache::ISemanticCache,

@@ -734,20 +734,48 @@ core::Result<std::vector<vector_storage::EntryRecord>> LongTermMemoryCompressor:
     const std::string& query,
     int top_k) {
 
-    if (!options_.embedding_pipeline || !options_.index_manager) {
-        return core::Status::Error(core::ErrorCode::FailedPrecondition,
-            "SearchFacts requires embedding_pipeline and index_manager");
-    }
+    return SearchFactsForTurn(owner, query, top_k, {});
+}
 
-    auto partition_r = EnsureUserPartition(owner);
-    if (!partition_r.ok()) {
-        return partition_r.status();
+core::Result<std::vector<vector_storage::EntryRecord>> LongTermMemoryCompressor::SearchFactsForTurn(
+    const MemoryOwner& owner, const std::string& query, int top_k,
+    const std::shared_ptr<::vector::TurnEmbeddingContext>& turn) {
+    if (turn) {
+        if (auto cached = turn->Find(options_.embedding_pipeline, query))
+            return SearchFactsWithEmbedding(owner, *cached, top_k);
     }
-    int64_t partition_id = partition_r.value();
+    return SearchPartition(owner, {}, top_k, query, turn);
+}
 
-    auto embed_r = options_.embedding_pipeline->Encode(query);
-    if (!embed_r.ok()) {
-        return embed_r.status();
+core::Result<std::vector<vector_storage::EntryRecord>> LongTermMemoryCompressor::SearchFactsWithEmbedding(
+    const MemoryOwner& owner, std::span<const float> embedding, int top_k) {
+    if (embedding.empty()) return core::Status::Error(core::ErrorCode::InvalidArgument, "empty L3 embedding");
+    return SearchPartition(owner, embedding, top_k, {}, {});
+}
+
+core::Result<std::vector<vector_storage::EntryRecord>> LongTermMemoryCompressor::SearchPartition(
+    const MemoryOwner& owner, std::span<const float> embedding, int top_k,
+    std::string_view query, const std::shared_ptr<::vector::TurnEmbeddingContext>& turn) {
+    if (!options_.index_manager || (embedding.empty() && !options_.embedding_pipeline)) {
+        return core::Status::Error(core::ErrorCode::FailedPrecondition, "L3 search is not configured");
+    }
+    if (auto status = ValidateOwner(owner); !status.ok()) return status;
+    // 纯召回不创建分区；只有确认分区存在且非空后才考虑补算向量。
+    auto partition = options_.partition_registry->Lookup(
+        {options_.collection_id, owner.tenant_id, owner.user_id, "L3"});
+    if (!partition.ok()) return partition.status();
+    if (!partition.value()) return std::vector<vector_storage::EntryRecord>{};
+    auto snapshot = options_.vector_repo->GetPartitionSnapshot(*partition.value());
+    if (!snapshot.ok()) return snapshot.status();
+    if (snapshot.value().vector_count == 0) return std::vector<vector_storage::EntryRecord>{};
+
+    std::vector<float> encoded;
+    if (embedding.empty()) {
+        auto result = options_.embedding_pipeline->Encode(query);
+        if (!result.ok()) return result.status();
+        encoded = std::move(result).value();
+        if (turn) turn->Publish(options_.embedding_pipeline, query, encoded);
+        embedding = encoded;
     }
 
     vector::IndexSearchOptions search_opts;
@@ -756,9 +784,7 @@ core::Result<std::vector<vector_storage::EntryRecord>> LongTermMemoryCompressor:
     search_opts.memory_type = "fact";
     search_opts.min_score = options_.min_relevance_score;
 
-    return options_.index_manager->Search(partition_id,
-        std::span<const float>(embed_r.value().data(), embed_r.value().size()),
-        search_opts);
+    return options_.index_manager->Search(*partition.value(), embedding, search_opts);
 }
 
 }
