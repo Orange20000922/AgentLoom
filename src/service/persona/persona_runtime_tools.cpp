@@ -10,6 +10,8 @@ agent::skill::SkillToolCallContext PersonaRuntime::ToolCallContext(
     context.user_uuid = session.user_uuid;
     context.persona_id = session.persona_id;
     context.trace_id = prepared.request.trace_id;
+    context.user_input = prepared.request.user_input;
+    context.emotion_enable = prepared.emotion_enable;
     context.allowed_tool_names.emplace();
     for (const auto& tool : prepared.tools) context.allowed_tool_names->push_back(tool.name);
     context.max_result_bytes = options_.max_tool_result_bytes;

@@ -171,6 +171,7 @@ core::Result<SessionSnapshot> SessionManager::CreateSession(CreateSessionRequest
                                        "recovery history exceeds committed turn count");
         }
         slot->state.metrics.turn_count = request.committed_turn_count;
+        slot->state.emotion_processed_turn_count = request.committed_turn_count;
         const auto keep = std::min(request.committed_history.size(), options_.max_recent_turns);
         auto first = request.committed_history.end() - keep;
         for (; first != request.committed_history.end(); ++first) {
@@ -499,24 +500,61 @@ core::Status SessionManager::SubmitIoFromSessionTask(const SessionState& locked_
                   std::move(identity));
 }
 
-void SessionManager::DispatchPostEmotion(const std::shared_ptr<SessionSlot>& slot, std::string session_id,
-                                         SessionTurnReceipt receipt, PostTurnEmotion post) noexcept {
-    try {
-        // 弱引用隔离同名重建；sequence 在下轮取快照时失效，turn_index 是提交版本。
-        post(compute_pool_, [weak = std::weak_ptr(slot), session_id = std::move(session_id), receipt](
-                                const EmotionInfo& evidence) {
-            auto current = weak.lock();
-            if (!current) return;
-            std::lock_guard lock(current->mutex);
-            auto& state = current->state;
-            if (state.status != SessionStatus::Active || state.session_id != session_id ||
-                current->next_turn_sequence != receipt.sequence + 1 ||
-                state.metrics.turn_count != receipt.turn_index) return;
-            state.emotion_state.AddReplyEvidence(evidence.primary, evidence.intensity);
-        });
-    } catch (...) {
-        logger_.warn("post-turn emotion dispatch skipped");
+core::Result<EmotionSkillSnapshot> SessionManager::ReadEmotionSnapshot(std::string_view session_id) const {
+    auto slot = FindSlot(session_id);
+    if (!slot.ok()) return slot.status();
+    std::lock_guard lock(slot.value()->mutex);
+    const auto& state = slot.value()->state;
+    if (state.status != SessionStatus::Active)
+        return core::Status::Error(core::ErrorCode::Cancelled, "emotion session is closing");
+    EmotionSkillSnapshot snapshot{state.personality, state.prompt_builder, state.emotion_state,
+        state.emotion_processed_turn_count, state.metrics.turn_count, std::nullopt, 0, state.cached_user_emotion};
+    if (snapshot.committed_turn_count > snapshot.emotion_processed_turn_count && !state.recent_history.empty()) {
+        snapshot.last_committed_turn = state.recent_history.back();
+        snapshot.skipped_turns = snapshot.committed_turn_count - snapshot.emotion_processed_turn_count - 1;
     }
+    return snapshot;
+}
+
+core::Result<EmotionState> SessionManager::CommitEmotionUpdate(std::string_view session_id,
+    std::uint64_t expected_processed_turn_count, std::uint64_t new_processed_turn_count,
+    EmotionStateTracker updated_tracker) {
+    auto slot = FindSlot(session_id);
+    if (!slot.ok()) return slot.status();
+    std::lock_guard lock(slot.value()->mutex);
+    auto& state = slot.value()->state;
+    if (state.status != SessionStatus::Active || new_processed_turn_count != state.metrics.turn_count ||
+        new_processed_turn_count <= expected_processed_turn_count)
+        return core::Status::Error(core::ErrorCode::FailedPrecondition, "stale emotion turn");
+    // 并发重复调用返回胜者的实际状态（包括噪声），不再推进一次。
+    if (state.emotion_processed_turn_count == new_processed_turn_count) return state.emotion_state.state();
+    if (state.emotion_processed_turn_count != expected_processed_turn_count)
+        return core::Status::Error(core::ErrorCode::FailedPrecondition, "emotion watermark changed");
+    state.emotion_state = std::move(updated_tracker);
+    state.emotion_processed_turn_count = new_processed_turn_count;
+    return state.emotion_state.state();
+}
+
+core::Status SessionManager::CacheUserEmotion(std::string_view session_id, std::string user_input, EmotionInfo emotion) {
+    auto slot = FindSlot(session_id);
+    if (!slot.ok()) return slot.status();
+    std::lock_guard lock(slot.value()->mutex);
+    auto& state = slot.value()->state;
+    if (state.status != SessionStatus::Active)
+        return core::Status::Error(core::ErrorCode::Cancelled, "emotion session is closing");
+    state.cached_user_emotion = CachedUserEmotion{std::move(user_input), std::move(emotion)};
+    return core::Status::Ok();
+}
+
+static void CommitEmotionLocked(SessionState& state, SessionTurnCommit& commit) {
+    // 直连提交成对结果；Skill 已就地写回，不能用轮首快照覆盖。关闭轮不参与后续补算。
+    if (commit.emotion_state || !commit.emotion_enable) {
+        state.emotion_processed_turn_count = state.metrics.turn_count + 1;
+        state.cached_user_emotion.reset();
+    }
+    if (commit.emotion_state) state.emotion_state = std::move(*commit.emotion_state);
+    commit.turn.valence = state.emotion_state.state().valence;
+    commit.turn.arousal = state.emotion_state.state().arousal;
 }
 
 core::Status SessionManager::SubmitTurn(DispatchOptions options,
@@ -609,7 +647,7 @@ core::Status SessionManager::SubmitTurn(DispatchOptions options,
                             core::ErrorCode::Cancelled,
                             "session turn commit was fenced");
                     } else {
-                        slot->state.emotion_state = std::move(commit.emotion_state);
+                        CommitEmotionLocked(slot->state, commit);
                         slot->state.last_active = std::chrono::steady_clock::now();
                         slot->state.last_trace_id = commit.trace_id.empty() ? trace_id : commit.trace_id;
                         slot->state.recent_history.push_back(std::move(commit.turn));
@@ -628,8 +666,6 @@ core::Status SessionManager::SubmitTurn(DispatchOptions options,
 
             // Turn 状态已经完成 snapshot/commit 后释放 lane；callback/WS 背压不应阻塞下一 Turn。
             turn_lock.unlock();
-            if (turn_status.ok() && commit.post_emotion)
-                DispatchPostEmotion(slot, session_id, receipt, std::move(commit.post_emotion));
 
             if (!turn_status.ok()) {
                 logger_.warn("[trace={}] [session] turn failed module={} op={} session={} reason={}",
@@ -786,7 +822,6 @@ core::Status SessionManager::SubmitTurnAsync(DispatchOptions options,
                         ? core::Status::Ok()
                         : result.status();
                     SessionTurnReceipt receipt;
-                    PostTurnEmotion post;
                     if (result.ok()) {
                         auto commit = std::move(result).value();
                         std::lock_guard lock(slot->mutex);
@@ -796,7 +831,7 @@ core::Status SessionManager::SubmitTurnAsync(DispatchOptions options,
                                 core::ErrorCode::Cancelled,
                                 "async session turn commit was fenced");
                         } else {
-                            slot->state.emotion_state = std::move(commit.emotion_state);
+                            CommitEmotionLocked(slot->state, commit);
                             slot->state.last_active = std::chrono::steady_clock::now();
                             slot->state.last_trace_id = commit.trace_id.empty()
                                 ? trace_id
@@ -809,7 +844,6 @@ core::Status SessionManager::SubmitTurnAsync(DispatchOptions options,
                             while (slot->state.recent_history.size() > slot->state.max_recent_turns) {
                                 slot->state.recent_history.pop_front();
                             }
-                            post = std::move(commit.post_emotion);
                             receipt.sequence = sequence;
                             receipt.turn_index = slot->state.metrics.turn_count;
                         }
@@ -822,8 +856,6 @@ core::Status SessionManager::SubmitTurnAsync(DispatchOptions options,
                     }
 
                     // 先释放 scheduler lane/quota，再执行可能带 WebSocket 背压的业务 callback。
-                    if (turn_status.ok() && post)
-                        DispatchPostEmotion(slot, session_id, receipt, std::move(post));
                     completion_state->deferred.Complete(turn_status);
                     if (turn_status.ok()) {
                         operation_state->Finish(receipt, true);

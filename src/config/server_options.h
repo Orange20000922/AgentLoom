@@ -576,10 +576,6 @@ PersonaGatewayServerOptionsT ToPersonaGatewayServerOptions(const MultimodalServe
     options.runtime.default_model = config.persona_gateway.runtime_default_model.empty()
         ? config.llm.model
         : config.persona_gateway.runtime_default_model;
-    options.runtime.emotion_prefetch.keywords = config.emotion_prefetch.keywords;
-    options.runtime.emotion_prefetch.cooldown_turns = config.emotion_prefetch.cooldown_turns;
-    options.runtime.emotion_prefetch.post_turn = config.emotion_prefetch.post_turn;
-    options.runtime.emotion_prefetch.max_pending = config.emotion_prefetch.max_pending;
     options.runtime.emotion_generation.default_generation.max_tokens =
         config.emotion_generation.max_tokens;
     options.runtime.emotion_generation.min_tokens = config.emotion_generation.min_tokens;

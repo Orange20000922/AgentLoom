@@ -316,6 +316,7 @@ core::Result<std::vector<llm::ChatMessage>> SkillToolCallCoordinator::Execute(
         request.user_uuid = context.user_uuid;
         request.persona_id = context.persona_id;
         request.trace_id = context.trace_id;
+        request.user_input = context.user_input;
         SkillExecutionCallbacks callbacks;
         callbacks.on_result = [completion](SkillResult completed) {
             std::lock_guard lock(completion->mutex);
@@ -502,6 +503,7 @@ core::Status SkillToolCallCoordinator::ExecuteAsync(
         request.user_uuid = state->context.user_uuid;
         request.persona_id = state->context.persona_id;
         request.trace_id = state->context.trace_id;
+        request.user_input = state->context.user_input;
         const auto declared_manifest = manifest.value();
         auto call_finished = std::make_shared<std::atomic<bool>>(false);
         SkillExecutionCallbacks callbacks;

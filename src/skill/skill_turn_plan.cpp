@@ -19,6 +19,8 @@ core::Result<SkillTurnPlan> BuildSkillTurnPlan(
         if (!result.ok()) return result.status();
         required = std::move(result).value();
     }
+    // 硬关闭先于必选、Always 和召回合并，避免从其它通道重新声明。
+    auto disabled = [&](std::string_view id) { return !context.emotion_enable && id == "persona.emotion"; };
     std::unordered_set<std::string> selected;
     auto add = [&](const SkillManifest& manifest) -> core::Status {
         if (selected.insert(manifest.skill_id).second) plan.manifests.push_back(manifest);
@@ -29,17 +31,20 @@ core::Result<SkillTurnPlan> BuildSkillTurnPlan(
         return core::Status::Ok();
     };
     for (const auto& item : required) {
+        if (disabled(item.skill_id)) continue;
         auto manifest = registry.Require(item.skill_id, item.version);
         if (!manifest.ok()) return manifest.status();
         if (auto status = add(manifest.value()); !status.ok()) return status;
         plan.required_names.push_back(manifest.value().tool_name);
     }
     for (const auto& manifest : catalog.value()) {
+        if (disabled(manifest.skill_id)) continue;
         if (manifest.exposure == ToolExposure::Always) {
             if (auto status = add(manifest); !status.ok()) return status;
         }
     }
     for (const auto& hit : recalled) {
+        if (disabled(hit.skill_id)) continue;
         plan.recalled_ids.push_back(hit.skill_id);
         auto manifest = registry.Find(hit.skill_id, hit.version);
         if (!manifest.ok()) return manifest.status();

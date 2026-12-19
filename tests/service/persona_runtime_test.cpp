@@ -1,4 +1,5 @@
 #include "persona_runtime.h"
+#include "persona_runtime_test_support.h"
 #include "persona_interaction.h"
 #include "gateway_session_affinity_scheduler.h"
 #include "runtime_maintenance_service.h"
@@ -34,36 +35,6 @@ private:
 };
 
 REGISTER_STATEFUL_SKILL(RuntimeTriggeredStatefulSkill, "test.runtime.triggered", "1.0.0");
-
-using agent::llm::ChatCompletionRequest;
-using agent::llm::ChatCompletionResponse;
-using agent::llm::ChatMessage;
-using agent::semantic_cache::CacheLookupRequest;
-using agent::semantic_cache::CacheLookupResult;
-using agent::semantic_cache::CacheStoreRequest;
-using agent::service::persona::ChatRequest;
-using agent::service::persona::ChatResponse;
-using agent::service::persona::CreateSessionRequest;
-using agent::service::persona::EmotionAnalysis;
-using agent::service::persona::EmotionCalibrationSample;
-using agent::service::persona::GatewaySessionAffinityScheduler;
-using agent::service::persona::GatewaySessionAffinitySchedulerOptions;
-using agent::service::persona::GenerationParams;
-using agent::service::persona::NeutralEmotionAnalyzer;
-using agent::service::persona::PersonaRuntime;
-using agent::service::persona::PersonaRuntimeOptions;
-using agent::service::persona::PersonalityConfig;
-using agent::service::persona::SemanticMemoryContextProvider;
-using agent::service::persona::SessionManager;
-using agent::service::persona::SkillObservation;
-using agent::service::persona::SkillSessionManager;
-using agent::service::persona::SkillSessionOptions;
-using agent::service::persona::SkillSessionStartRequest;
-using agent::service::persona::SkillSessionState;
-using agent::service::persona::SkillSessionStopRequest;
-using agent::service::persona::ToolMemoryContext;
-using agent::service::persona::ToolMemoryHit;
-using agent::service::persona::ToolMemoryQuery;
 
 class ManualMemoryContextProvider final
     : public agent::service::persona::IMemoryContextProvider,
@@ -143,54 +114,6 @@ public:
                            std::string_view) override {
         return core::Status::Ok();
     }
-};
-
-class FakeSemanticCache final : public agent::semantic_cache::ISemanticCache {
-public:
-    core::Result<CacheLookupResult> Lookup(const CacheLookupRequest& req) override {
-        std::lock_guard lock(mutex_);
-        last_lookup = req;
-        CacheLookupResult result;
-        result.hit = lookup_hit;
-        result.payload = lookup_payload;
-        result.similarity_score = 0.97f;
-        return result;
-    }
-
-    core::Status Store(const CacheStoreRequest& req) override {
-        std::lock_guard lock(mutex_);
-        stores.push_back(req);
-        return core::Status::Ok();
-    }
-
-    bool lookup_hit = true;
-    std::string lookup_payload = "历史筛选上下文";
-    CacheLookupRequest last_lookup;
-    std::vector<CacheStoreRequest> stores;
-    std::mutex mutex_;
-};
-
-class FakeLlmClient final : public agent::llm::ILlmClient {
-public:
-    core::Result<ChatCompletionResponse> Complete(const ChatCompletionRequest& req) override {
-        std::lock_guard lock(mutex_);
-        last_request = req;
-        ChatCompletionResponse response;
-        if (tool_round_trip && call_count++ == 0) {
-            response.tool_calls.push_back({"persona-call-1", "vision.observe", R"({"reason":"look"})"});
-        } else {
-            response.content = tool_round_trip ? "工具结果后的最终回复" : "这是回复";
-        }
-        response.prompt_tokens = 30;
-        response.completion_tokens = 12;
-        response.total_tokens = 42;
-        return response;
-    }
-
-    bool tool_round_trip = false;
-    int call_count = 0;
-    ChatCompletionRequest last_request;
-    std::mutex mutex_;
 };
 
 class RecordingToolCallCoordinator final
@@ -286,190 +209,6 @@ private:
     int execution_count_ = 0;
 };
 
-class ManualAsyncLlmClient final : public agent::llm::IAsyncLlmClient {
-private:
-    struct Pending;
-
-    class Operation final : public agent::llm::IAsyncLlmOperation {
-    public:
-        explicit Operation(std::weak_ptr<Pending> pending)
-            : pending_(std::move(pending)) {}
-
-        void Cancel() noexcept override;
-
-    private:
-        std::weak_ptr<Pending> pending_;
-    };
-
-    struct Pending {
-        ChatCompletionRequest request;
-        Callback callback;
-        std::atomic<bool> completed{false};
-
-        void Finish(core::Result<ChatCompletionResponse> result) noexcept {
-            if (completed.exchange(true, std::memory_order_acq_rel)) {
-                return;
-            }
-            callback(std::move(result));
-        }
-    };
-
-public:
-    core::Result<std::shared_ptr<agent::llm::IAsyncLlmOperation>> CompleteAsync(
-        ChatCompletionRequest request,
-        Callback callback) override {
-        auto pending = std::make_shared<Pending>();
-        pending->request = std::move(request);
-        pending->callback = std::move(callback);
-        {
-            std::lock_guard lock(mutex_);
-            pending_.push_back(pending);
-        }
-        condition_.notify_all();
-        if (before_return) before_return(Count());
-        if (immediate_first_tool && Count() == 1) {
-            ChatCompletionResponse response;
-            response.tool_calls.push_back({"immediate-call", "vision_observe", "{}"});
-            pending->Finish(std::move(response));
-        }
-        return std::shared_ptr<agent::llm::IAsyncLlmOperation>(
-            std::make_shared<Operation>(pending));
-    }
-
-    bool WaitForCount(std::size_t count, std::chrono::milliseconds timeout) {
-        std::unique_lock lock(mutex_);
-        return condition_.wait_for(lock, timeout, [&] { return pending_.size() >= count; });
-    }
-
-    void Complete(std::size_t index, std::string content) {
-        std::shared_ptr<Pending> pending;
-        {
-            std::lock_guard lock(mutex_);
-            ASSERT_LT(index, pending_.size());
-            pending = pending_[index];
-        }
-        ChatCompletionResponse response;
-        response.content = std::move(content);
-        response.model = "async-test-model";
-        response.prompt_tokens = 11;
-        response.completion_tokens = 7;
-        response.total_tokens = 18;
-        pending->Finish(std::move(response));
-    }
-
-    void CompleteWithToolCall(std::size_t index,
-                              std::string id,
-                              std::string name,
-                              std::string arguments) {
-        std::shared_ptr<Pending> pending;
-        {
-            std::lock_guard lock(mutex_);
-            ASSERT_LT(index, pending_.size());
-            pending = pending_[index];
-        }
-        ChatCompletionResponse response;
-        response.model = "async-test-model";
-        response.prompt_tokens = 23;
-        response.completion_tokens = 5;
-        response.total_tokens = 28;
-        response.tool_calls.push_back({std::move(id), std::move(name), std::move(arguments)});
-        pending->Finish(std::move(response));
-    }
-
-    ChatCompletionRequest RequestAt(std::size_t index) const {
-        std::lock_guard lock(mutex_);
-        return pending_.at(index)->request;
-    }
-
-    std::size_t Count() const {
-        std::lock_guard lock(mutex_);
-        return pending_.size();
-    }
-
-    std::function<void(std::size_t)> before_return;
-    bool immediate_first_tool = false;
-
-private:
-    mutable std::mutex mutex_;
-    std::condition_variable condition_;
-    std::vector<std::shared_ptr<Pending>> pending_;
-};
-
-void ManualAsyncLlmClient::Operation::Cancel() noexcept {
-    if (auto pending = pending_.lock()) {
-        pending->Finish(core::Status::Error(core::ErrorCode::Cancelled,
-                                            "manual async LLM operation cancelled"));
-    }
-}
-
-class FixedEmotionAnalyzer final : public agent::service::persona::IEmotionAnalyzer {
-public:
-    explicit FixedEmotionAnalyzer(EmotionAnalysis analysis)
-        : analysis_(std::move(analysis)) {}
-
-    core::Result<EmotionAnalysis> Analyze(std::string_view,
-                                          std::string_view,
-                                          std::shared_ptr<const PersonalityConfig> = nullptr) override {
-        ++calls;
-        return analysis_;
-    }
-    std::atomic_int calls{0};
-
-private:
-    EmotionAnalysis analysis_;
-};
-
-class ManualAsyncEmotionAnalyzer final
-    : public agent::service::persona::IEmotionAnalyzer,
-      public agent::service::persona::IAsyncEmotionAnalyzer {
-public:
-    core::Result<EmotionAnalysis> Analyze(
-        std::string_view,
-        std::string_view,
-        std::shared_ptr<const PersonalityConfig> = nullptr) override {
-        return core::Status::Error(core::ErrorCode::InternalError,
-                                   "unexpected synchronous emotion analysis");
-    }
-
-    core::Status AnalyzeAsync(
-        std::string text,
-        std::string trace_id,
-        std::shared_ptr<const PersonalityConfig>,
-        AnalyzeCompletion completion) override {
-        {
-            std::lock_guard lock(mutex_);
-            texts_.push_back(std::move(text));
-            trace_ids_.push_back(std::move(trace_id));
-            completions_.push_back(std::move(completion));
-        }
-        condition_.notify_all();
-        return core::Status::Ok();
-    }
-
-    bool WaitForCount(std::size_t count) {
-        std::unique_lock lock(mutex_);
-        return condition_.wait_for(lock, std::chrono::seconds(2), [&] {
-            return completions_.size() >= count;
-        });
-    }
-
-    void Complete(std::size_t index, EmotionAnalysis emotion) {
-        AnalyzeCompletion completion;
-        {
-            std::lock_guard lock(mutex_);
-            completion = std::move(completions_.at(index));
-        }
-        completion(std::move(emotion));
-    }
-
-private:
-    std::mutex mutex_;
-    std::condition_variable condition_;
-    std::vector<std::string> texts_;
-    std::vector<std::string> trace_ids_;
-    std::vector<AnalyzeCompletion> completions_;
-};
-
 class RecordingEmotionCalibrationSink final : public agent::service::persona::IEmotionCalibrationSampleSink {
 public:
     core::Status Record(const EmotionCalibrationSample& sample) override {
@@ -506,33 +245,6 @@ public:
     std::vector<agent::llm::ChatCompletionRequest::Tool> tools;
     std::mutex mutex_;
 };
-
-CreateSessionRequest MakeSessionRequest() {
-    PersonalityConfig personality;
-    personality.name = "小橘";
-    personality.description = "教育陪伴人格";
-
-    CreateSessionRequest req;
-    req.user_uuid = "user-runtime";
-    req.persona_id = "persona-main";
-    req.session_id = "session-runtime";
-    req.trace_id = "trace-create";
-    req.personality = std::move(personality);
-    req.time_awareness = false;
-    req.emotion_state_config.noise_sigma = 0.0;
-    return req;
-}
-
-EmotionAnalysis MakeEmotion(std::string primary, double intensity) {
-    EmotionAnalysis analysis;
-    analysis.emotion.primary = std::move(primary);
-    analysis.emotion.intensity = intensity;
-    analysis.emotion.primary_prob = 1.0;
-    analysis.emotion.probabilities = {{analysis.emotion.primary, 1.0}};
-    analysis.behavior = "unknown";
-    analysis.tone = "neutral";
-    return analysis;
-}
 
 EmotionAnalysis MakeUncertainEmotion() {
     EmotionAnalysis analysis;
@@ -655,9 +367,9 @@ TEST(PersonaRuntimeTest, AsyncLlmReleasesWorkerAndPreservesPerSessionOrder) {
     compute.Shutdown(true);
 }
 
-TEST(PersonaRuntimeTest, EmotionPrefetchFreezesWhenDisabledAndDecaysOnCooldownWithoutTools) {
-    core::ThreadPool compute({1, 32, "prefetch-compute"});
-    core::ThreadPool io({1, 32, "prefetch-io"});
+TEST(PersonaRuntimeTest, DirectEmotionUpdatesBothSidesOnlyWhenEnabled) {
+    core::ThreadPool compute({1, 32, "direct-compute"});
+    core::ThreadPool io({1, 32, "direct-io"});
     ASSERT_TRUE(compute.Start().ok());
     ASSERT_TRUE(io.Start().ok());
     SessionManager sessions(compute, io);
@@ -670,8 +382,6 @@ TEST(PersonaRuntimeTest, EmotionPrefetchFreezesWhenDisabledAndDecaysOnCooldownWi
     PersonaRuntimeOptions options{.default_model = "test-model"};
     options.max_model_tool_rounds = 0;
     options.emotion_generation.default_generation.max_tokens = 8192;
-    options.emotion_prefetch.cooldown_turns = 1;
-    options.emotion_prefetch.keywords = {"开心"};
     PersonaRuntime runtime(sessions, memory, emotion, llm, options);
     auto turn = [&](bool enabled, std::string input, std::string expected) {
         std::promise<core::Result<ChatResponse>> promise;
@@ -699,58 +409,9 @@ TEST(PersonaRuntimeTest, EmotionPrefetchFreezesWhenDisabledAndDecaysOnCooldownWi
     turn(false, "开心", "neutral");
     EXPECT_EQ(snapshot().valence, stimulated.valence);
     EXPECT_EQ(snapshot().arousal, stimulated.arousal);
-    turn(true, "开心", "neutral");
+    turn(true, "普通消息", "joy");
+    EXPECT_EQ(emotion->calls.load(), 4);
     EXPECT_EQ(snapshot().turn_count, 2);
-    EXPECT_NE(snapshot().valence, stimulated.valence);
-    turn(true, "普通消息", "neutral");
-    EXPECT_EQ(emotion->calls.load(), 2);
-    EXPECT_EQ(snapshot().turn_count, 3);
-}
-
-TEST(PersonaRuntimeTest, PostTurnEmotionRejectsLateEvidenceWithoutSecondClockTick) {
-    core::ThreadPool compute({1, 32, "post-compute"});
-    core::ThreadPool io({1, 32, "post-io", std::make_shared<GatewaySessionAffinityScheduler>()});
-    ASSERT_TRUE(compute.Start().ok());
-    ASSERT_TRUE(io.Start().ok());
-    SessionManager sessions(compute, io);
-    ASSERT_TRUE(sessions.CreateSession(MakeSessionRequest()).ok());
-    auto memory = std::make_shared<SemanticMemoryContextProvider>(std::make_shared<FakeSemanticCache>());
-    auto emotion = std::make_shared<ManualAsyncEmotionAnalyzer>();
-    auto async_llm = std::make_shared<ManualAsyncLlmClient>();
-    PersonaRuntimeOptions options{.default_model = "test-model"};
-    options.emotion_prefetch.post_turn = true;
-    PersonaRuntime runtime(sessions, memory, emotion, std::make_shared<FakeLlmClient>(), options,
-        std::make_shared<agent::test::FixedAnswerCacheProvider>(), nullptr, nullptr,
-        core::LoggerAdapter::ForModule("test"), nullptr, async_llm);
-    for (int i = 0; i < 2; ++i) {
-        std::promise<core::Result<ChatResponse>> promise;
-        auto future = promise.get_future();
-        ChatRequest request;
-        request.session_id = "session-runtime";
-        request.user_input = "hello";
-        ASSERT_TRUE(runtime.SubmitChat(std::move(request), [&promise](auto result) {
-            promise.set_value(std::move(result));
-        }).ok());
-        ASSERT_TRUE(emotion->WaitForCount(2 * i + 1));
-        emotion->Complete(2 * i, MakeEmotion("neutral", 0));
-        ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-        ASSERT_TRUE(future.get().ok());
-        ASSERT_TRUE(emotion->WaitForCount(2 * i + 2));
-        // 等待唯一 compute worker 返回，确保手工回调发生在协程挂起之后。
-        std::promise<void> suspended;
-        ASSERT_TRUE(compute.Submit([&] { suspended.set_value(); }).ok());
-        suspended.get_future().wait();
-    }
-    auto state = [&] { return sessions.GetSessionSnapshot("session-runtime").value().emotion_state; };
-    auto before = state();
-    // 第二轮先完成，随后到达的第一轮不得覆盖新状态。
-    emotion->Complete(3, MakeEmotion("joy", 0.9));
-    auto after = state();
-    EXPECT_GT(after.valence, before.valence);
-    emotion->Complete(1, MakeEmotion("anger", 1));
-    EXPECT_EQ(state().valence, after.valence);
-    EXPECT_EQ(state().arousal, after.arousal);
-    EXPECT_EQ(state().turn_count, 2);
 }
 
 TEST(PersonaRuntimeTest, AsyncEmotionPrecedesMemoryAndReleasesTurnWorker) {

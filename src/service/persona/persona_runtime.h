@@ -296,21 +296,6 @@ struct ChatResponse {
 
 using ChatCallback = std::function<void(core::Result<ChatResponse>)>;
 
-class IEmotionTurnPolicy {
-public:
-    virtual ~IEmotionTurnPolicy() = default;
-    virtual bool ShouldPrefetch(std::string_view text, const EmotionState& state) const = 0;
-};
-
-class EmotionPrefetchSkill;
-struct EmotionPrefetchOptions {
-    std::shared_ptr<const IEmotionTurnPolicy> policy;
-    std::vector<std::string> keywords;
-    std::size_t cooldown_turns = 0;
-    bool post_turn = false;
-    std::size_t max_pending = 32;
-};
-
 struct PersonaRuntimeOptions {
     std::size_t recent_raw_turns = 10;
     std::string default_model;
@@ -329,7 +314,6 @@ struct PersonaRuntimeOptions {
     ContextBudgets context_budgets;
     std::shared_ptr<const ITrustedContextProvider> trusted_context_provider;
     std::shared_ptr<const IPersonaRuntimeObserver> observer;
-    EmotionPrefetchOptions emotion_prefetch;
 };
 
 class PersonaRuntime {
@@ -437,13 +421,13 @@ private:
         SessionState& session,
         ChatRequest request,
         RecalledContext memory,
-        std::chrono::steady_clock::time_point memory_start);
+        std::chrono::steady_clock::time_point memory_start, bool emotion_enable);
     core::Result<PreparedChat> PrepareChatAfterEmotion(
         SessionState& session,
         PreparedChat prepared,
         std::vector<ConversationTurn> recent_copy,
         EmotionAnalysis emotion,
-        bool emotion_enable, bool evidence);
+        bool evidence);
     agent::skill::SkillToolCallContext ToolCallContext(const SessionState& session,
         const PreparedChat& prepared) const;
     core::Status ResolveToolPlan(const SessionState& session, PreparedChat& prepared,
@@ -460,7 +444,7 @@ private:
     core::Result<std::vector<llm::ChatMessage>> BuildMessages(
         SessionState& session,
         const RecalledContext& memory,
-        const EmotionAnalysis& emotion,
+        const std::optional<EmotionAnalysis>& emotion,
         std::string_view user_input,
         const std::optional<std::string>& proactive_trigger,
         const std::optional<std::string>& emotion_hint) const;
@@ -532,7 +516,8 @@ private:
     SessionManager& sessions_;
     std::shared_ptr<IMemoryContextProvider> memory_provider_;
     std::shared_ptr<IAsyncMemoryContextProvider> async_memory_provider_;
-    std::shared_ptr<EmotionPrefetchSkill> emotion_skill_;
+    bool UsesEmotionSkill() const;
+    std::shared_ptr<IEmotionAnalyzer> emotion_analyzer_;
     std::shared_ptr<llm::ILlmClient> llm_client_;
     std::shared_ptr<llm::IAsyncLlmClient> async_llm_client_;
     // 可选借用线程池；组合根负责所有权，生命周期须覆盖 Shutdown 与全部 continuation。

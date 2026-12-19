@@ -165,14 +165,6 @@ void EmotionStateTracker::DecayTurn() {
     ++state_.turn_count;
 }
 
-void EmotionStateTracker::AddReplyEvidence(std::string_view label, double intensity) {
-    auto projected = Project(label, intensity);
-    if (!projected.ok() || intensity <= 0 || !EmotionMap().contains(std::string(label))) return;
-    // 延迟证据只修正当前 VA，不重复推进时钟或标签持续轮数。
-    state_.valence = std::clamp(state_.valence + config_.beta * projected.value().valence, -1.0, 1.0);
-    state_.arousal = std::clamp(state_.arousal + config_.beta * projected.value().arousal, -1.0, 1.0);
-}
-
 core::Result<EmotionState> EmotionStateTracker::ApplyStimulus(double valence_delta,
                                                               double arousal_delta) {
     if (!std::isfinite(valence_delta) || !std::isfinite(arousal_delta)) {
@@ -382,8 +374,8 @@ core::Result<std::string> PromptBuilder::BuildEmotionDirectives(const EmotionAna
 
     const double reliability = MapGet(cfg.emotion_reliability, emotion_analysis.emotion.primary, 0.7);
     const double effective_confidence = emotion_analysis.emotion.primary_prob * reliability;
-    const double strong = MapGet(cfg.confidence_thresholds, "strong", 0.5);
-    const double weak = MapGet(cfg.confidence_thresholds, "weak", 0.3);
+    const double strong = MapGet(cfg.confidence_thresholds, "strong", 0.2);
+    const double weak = MapGet(cfg.confidence_thresholds, "weak", 0.15);
     const double high_min = MapGet(cfg.intensity_levels, "high_min", 0.7);
 
     if (effective_confidence >= strong) {
