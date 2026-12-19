@@ -558,31 +558,12 @@ core::Result<std::shared_ptr<vector::OnnxTextEmbeddingModel>> CreateEmbeddingMod
 
 core::Result<L0MemoryCacheBundle> CreateL0MemoryCache(
     const ToolConfig& config,
-    std::shared_ptr<vector::OnnxTextEmbeddingModel> embedding_model) {
+    std::shared_ptr<vector::EmbeddingPipeline> embedding) {
     if (!config.l0_memory.enabled) {
         L0MemoryCacheBundle bundle;
         bundle.cache = std::make_shared<NoopSemanticCache>();
         return bundle;
     }
-    if (!fs::exists(config.embedding.tokenizer_path)) {
-        return core::Status::Error(core::ErrorCode::NotFound, "tokenizer not found: " + config.embedding.tokenizer_path);
-    }
-    if (!embedding_model) {
-        return core::Status::Error(
-            core::ErrorCode::FailedPrecondition,
-            "shared embedding model is required");
-    }
-
-    auto tokenizer = vector::HfTokenizer::LoadFromFile(config.embedding.tokenizer_path);
-    if (!tokenizer.ok()) {
-        return tokenizer.status();
-    }
-    auto tokenizer_ptr = std::make_shared<vector::HfTokenizer>(std::move(tokenizer).value());
-
-    auto embedding = std::make_shared<vector::EmbeddingPipeline>(
-        std::move(tokenizer_ptr),
-        std::move(embedding_model));
-
     agent::semantic_cache::RedisPoolOptions redis_options;
     redis_options.host = config.l0_memory.redis_host;
     redis_options.port = std::to_string(config.l0_memory.redis_port);
@@ -596,6 +577,10 @@ core::Result<L0MemoryCacheBundle> CreateL0MemoryCache(
     fs::create_directories(config.l0_memory.sqlite_path.parent_path());
 
     agent::semantic_cache::L0MemoryCacheAdapterOptions options;
+    options.batch_records = config.l0_memory.batch_records;
+    options.max_records_per_session = config.l0_memory.max_records_per_session;
+    options.max_records_per_owner = config.l0_memory.max_records_per_owner;
+    options.batch_ttl_seconds = config.l0_memory.batch_ttl_seconds;
     options.top_k = config.l0_memory.top_k;
     options.candidate_multiplier = config.l0_memory.candidate_multiplier;
     options.neighbors_per_hit = config.l0_memory.neighbors_per_hit;
@@ -744,7 +729,7 @@ core::Result<std::shared_ptr<agent::semantic_cache::ISemanticCache>> CreateDocum
 core::Result<std::shared_ptr<agent::memory::LongTermMemoryCompressor>> CreateL3MemoryCompressor(
     const ToolConfig& config,
     std::shared_ptr<agent::llm::ILlmClient> llm_client,
-    std::shared_ptr<vector::OnnxTextEmbeddingModel> embedding_model) {
+    std::shared_ptr<vector::EmbeddingPipeline> embedding_pipeline) {
     if (!config.l3_memory.enabled) {
         return std::shared_ptr<agent::memory::LongTermMemoryCompressor>{};
     }
@@ -822,20 +807,13 @@ core::Result<std::shared_ptr<agent::memory::LongTermMemoryCompressor>> CreateL3M
         static_cast<std::size_t>(config.embedding.expected_dimension),
         index_options);
 
-    auto embedding_pipeline = CreateEmbeddingPipeline(config, std::move(embedding_model));
-    if (!embedding_pipeline.ok()) {
-        sqlite_pool->Close();
-        redis->Shutdown();
-        return embedding_pipeline.status();
-    }
-
     agent::memory::LongTermMemoryCompressorOptions compressor_options;
     compressor_options.redis_pool = std::move(redis);
     compressor_options.llm_client = std::move(llm_client);
     compressor_options.vector_repo = std::move(vector_repo);
     compressor_options.partition_registry = std::move(partition_registry);
     compressor_options.index_manager = std::move(index_manager);
-    compressor_options.embedding_pipeline = std::move(embedding_pipeline).value();
+    compressor_options.embedding_pipeline = std::move(embedding_pipeline);
     compressor_options.collection_id = collection_id.value();
     compressor_options.mode = agent::memory::CompressorMode::Production;
     compressor_options.max_records_per_batch = config.l3_memory.max_records_per_batch;
@@ -855,19 +833,11 @@ core::Result<std::shared_ptr<agent::memory::LongTermMemoryCompressor>> CreateL3M
 // 能力种子记忆，并以 keyword 正则 + 向量双通道召回。与 skill_llm_e2e_test 的构造流程一致。
 core::Result<std::shared_ptr<agent::service::persona::IToolMemoryProvider>> CreateL4ToolMemoryProvider(
     const ToolConfig& config,
-    std::shared_ptr<vector::OnnxTextEmbeddingModel> embedding_model) {
+    std::shared_ptr<vector::EmbeddingPipeline> embedding_pipeline) {
     // 空 sqlite 路径或无 skill 时跳过 L4 工具记忆。
     if (config.skills.tool_memory_sqlite_path.empty() || config.skill_manifests.empty()) {
         return std::shared_ptr<agent::service::persona::IToolMemoryProvider>{};
     }
-    if (!embedding_model) {
-        return core::Status::Error(
-            core::ErrorCode::FailedPrecondition,
-            "shared embedding model is required for L4 tool memory");
-    }
-    auto embedding_pipeline = CreateEmbeddingPipeline(config, std::move(embedding_model));
-    if (!embedding_pipeline.ok()) return embedding_pipeline.status();
-
     fs::create_directories(config.skills.tool_memory_sqlite_path.parent_path());
     storage::sqlite::SqliteConnectionPoolOptions pool_options;
     pool_options.path = config.skills.tool_memory_sqlite_path.string();
@@ -915,7 +885,7 @@ core::Result<std::shared_ptr<agent::service::persona::IToolMemoryProvider>> Crea
             continue;
         }
 
-        auto encoded = embedding_pipeline.value()->Encode(payload);
+        auto encoded = embedding_pipeline->Encode(payload);
         if (!encoded.ok()) return encoded.status();
         agent::vector_storage::EntryRecord entry;
         entry.partition_id = partition.value();
@@ -964,7 +934,7 @@ core::Result<std::shared_ptr<agent::service::persona::IToolMemoryProvider>> Crea
 
     return std::shared_ptr<agent::service::persona::IToolMemoryProvider>(
         std::make_shared<agent::service::persona::VectorToolMemoryProvider>(
-            std::move(embedding_pipeline).value(),
+            std::move(embedding_pipeline),
             std::move(index_manager),
             std::move(partition_registry),
             std::move(provider_options)));
@@ -1106,7 +1076,13 @@ int main(int argc, char** argv) {
                  embedding_model->GetActiveExecutionProvider(),
                  config.embedding.onnx_model_path);
 
-        auto l0 = CreateL0MemoryCache(config, embedding_model);
+        // 三层共用相同编码空间，但分别解析自己的分区和召回策略。
+        auto turn_pipeline = CreateEmbeddingPipeline(config, embedding_model);
+        if (!turn_pipeline.ok()) {
+            logging::Shutdown();
+            return Fail("turn embedding: " + turn_pipeline.status().message());
+        }
+        auto l0 = CreateL0MemoryCache(config, turn_pipeline.value());
         if (!l0.ok()) {
             logging::Shutdown();
             return Fail("L0 memory: " + l0.status().message());
@@ -1119,7 +1095,7 @@ int main(int argc, char** argv) {
                  config.embedding.tokenizer_path,
                  config.embedding.onnx_model_path);
 
-        auto l3 = CreateL3MemoryCompressor(config, llm_client, embedding_model);
+        auto l3 = CreateL3MemoryCompressor(config, llm_client, turn_pipeline.value());
         if (!l3.ok()) {
             logging::Shutdown();
             return Fail("L3 memory: " + l3.status().message());
@@ -1179,7 +1155,7 @@ int main(int argc, char** argv) {
                  config.skill_manifests.size(),
                  config.skills.manifest_directory.string(),
                  config.skills.manifest_filename_regex);
-        auto l4_tool_memory = CreateL4ToolMemoryProvider(config, embedding_model);
+        auto l4_tool_memory = CreateL4ToolMemoryProvider(config, turn_pipeline.value());
         if (!l4_tool_memory.ok()) {
             logging::Shutdown();
             return Fail("L4 tool memory: " + l4_tool_memory.status().message());

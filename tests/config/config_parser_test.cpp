@@ -115,6 +115,25 @@ TEST(ConfigSectionSelectionTest, BuildsAndValidatesOnlySelectedSections) {
     EXPECT_THROW(server_config::ValidateOptions(options), std::runtime_error);
 }
 
+TEST(ConfigOptionParserTest, LoadsL0LimitsAndEmbeddingThreads) {
+    ScopedTempDirectory tmp("l0_limits");
+    const auto config_file = tmp.path() / "config.json";
+    WriteFile(config_file, R"({
+        "l0_memory":{"max_cached_records":100,"batch_records":8,
+                     "max_records_per_session":32,"max_records_per_owner":64,"batch_ttl_seconds":0},
+        "embedding":{"intra_op_num_threads":2,"inter_op_num_threads":1}
+    })");
+    auto options = Parse({"server", "--llm", "llm.gguf", "--config", config_file.string()});
+    EXPECT_EQ(options.l0_memory.max_cached_records, 100u);
+    EXPECT_EQ(options.l0_memory.batch_records, 8u);
+    EXPECT_EQ(options.l0_memory.max_records_per_session, 32u);
+    EXPECT_EQ(options.l0_memory.max_records_per_owner, 64u);
+    EXPECT_EQ(options.l0_memory.batch_ttl_seconds, 0u);
+    EXPECT_EQ(MultimodalServerOptions{}.l0_memory.batch_ttl_seconds, 604800u);
+    EXPECT_EQ(options.embedding.intra_op_num_threads, 2);
+    EXPECT_EQ(options.embedding.inter_op_num_threads, 1);
+}
+
 TEST(ConfigEmotionSectionTest, LoadsGenerationBudgetAndWeights) {
     ScopedTempDirectory tmp("emotion_generation_cfg");
     const auto config_file = tmp.path() / "config.json";

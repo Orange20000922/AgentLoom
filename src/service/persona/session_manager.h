@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../vector/turn_embedding_context.h"
+
 #include "logger_adapter.h"
 #include "persona_algorithm.h"
 #include "result.h"
@@ -51,6 +53,7 @@ struct ConversationTurn {
     std::optional<double> arousal;
     // 稳定回合标识，用于 L0 与近期历史跨来源去重；旧持久化记录可为空并回退到内容匹配。
     std::string turn_id;
+    std::shared_ptr<::vector::TurnEmbeddingContext> turn_embeddings;
 };
 
 struct SessionOptions {

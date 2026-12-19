@@ -214,8 +214,8 @@ core::Result<std::shared_ptr<L0MemoryCacheAdapter::SessionIndexEntry>> L0MemoryC
     if (!redis_pool_) {
         return core::Status::Error(core::ErrorCode::FailedPrecondition, "L0 memory redis pool is not initialized");
     }
-    if (!sqlite_pool_) {
-        return core::Status::Error(core::ErrorCode::FailedPrecondition, "L0 memory sqlite path is not configured");
+    if (!metadata_store_) {
+        return core::Status::Error(core::ErrorCode::FailedPrecondition, "L0 metadata store is not configured");
     }
 
     const L0SessionKey key{
@@ -234,8 +234,8 @@ core::Result<std::shared_ptr<L0MemoryCacheAdapter::SessionIndexEntry>> L0MemoryC
         }
     }
 
-    if (auto status = sqlite_pool_->Start(); !status.ok()) {
-        return status;
+    if (sqlite_pool_) {
+        if (auto status = sqlite_pool_->Start(); !status.ok()) return status;
     }
     if (metadata_ready_) {
         if (auto status = metadata_ready_(); !status.ok()) {
@@ -247,7 +247,9 @@ core::Result<std::shared_ptr<L0MemoryCacheAdapter::SessionIndexEntry>> L0MemoryC
         key,
         redis_pool_,
         metadata_store_,
-        max_cached_records_);
+        max_cached_records_,
+        cache_vector::L0BatchLimits{options_.batch_records, options_.max_records_per_session,
+                                    options_.max_records_per_owner, options_.batch_ttl_seconds});
     auto candidate = std::make_shared<SessionIndexEntry>(std::move(index));
 
     // 同 Session 并发首次访问允许构造候选对象，但最终只发布一个共享实例。
@@ -411,10 +413,14 @@ core::Result<CacheLookupResult> L0MemoryCacheAdapter::Lookup(const CacheLookupRe
     if (req.text.empty()) {
         return CacheLookupResult{};
     }
+    if (req.turn_embeddings) {
+        if (auto cached = req.turn_embeddings->Find(embedding_, req.text)) return LookupWithEmbedding(req, *cached);
+    }
     auto query_embedding = embedding_->Encode(req.text);
     if (!query_embedding.ok()) {
         return query_embedding.status();
     }
+    if (req.turn_embeddings) req.turn_embeddings->Publish(embedding_, req.text, query_embedding.value());
     return LookupWithEmbedding(req, query_embedding.value());
 }
 
@@ -425,9 +431,10 @@ core::Status L0MemoryCacheAdapter::LookupAsync(
         return core::Status::Error(core::ErrorCode::InvalidArgument,
                                    "L0 lookup completion is required");
     }
-    if (!batch_coordinator_) {
+    auto cached = request.turn_embeddings ? request.turn_embeddings->Find(embedding_, request.text) : nullptr;
+    if (!batch_coordinator_ || cached) {
         try {
-            completion(Lookup(request));
+            completion(cached && !request.text.empty() ? LookupWithEmbedding(request, *cached) : Lookup(request));
         } catch (...) {
             return core::Status::Error(core::ErrorCode::InternalError,
                                        "L0 lookup completion threw an exception");
@@ -470,6 +477,10 @@ core::Status L0MemoryCacheAdapter::LookupAsync(
                 completion(embedding.status());
                 return;
             }
+            // 先发布再通知下游；即使 L0 未命中也能复用查询向量。
+            if (request_holder->turn_embeddings) {
+                request_holder->turn_embeddings->Publish(self->embedding_, request_holder->text, embedding.value());
+            }
             completion(self->LookupWithEmbedding(*request_holder, entry, embedding.value()));
         },
     });
@@ -483,10 +494,15 @@ core::Status L0MemoryCacheAdapter::Store(const CacheStoreRequest& req) {
         return core::Status::Ok();
     }
 
+    if (req.origin.turn_embeddings) {
+        if (auto cached = req.origin.turn_embeddings->Find(embedding_, req.origin.text))
+            return StoreWithEmbedding(req, *cached);
+    }
     auto text_embedding = embedding_->Encode(req.origin.text);
     if (!text_embedding.ok()) {
         return text_embedding.status();
     }
+    if (req.origin.turn_embeddings) req.origin.turn_embeddings->Publish(embedding_, req.origin.text, text_embedding.value());
     return StoreWithEmbedding(req, std::move(text_embedding).value());
 }
 
@@ -497,9 +513,12 @@ core::Status L0MemoryCacheAdapter::StoreAsync(
         return core::Status::Error(core::ErrorCode::InvalidArgument,
                                    "L0 store completion is required");
     }
-    if (!batch_coordinator_) {
+    auto cached = request.origin.turn_embeddings
+        ? request.origin.turn_embeddings->Find(embedding_, request.origin.text) : nullptr;
+    if (!batch_coordinator_ || cached) {
         try {
-            completion(Store(request));
+            completion(cached && !request.origin.text.empty() && !request.response_payload.empty()
+                ? StoreWithEmbedding(request, *cached) : Store(request));
         } catch (...) {
             return core::Status::Error(core::ErrorCode::InternalError,
                                        "L0 store completion threw an exception");
@@ -541,6 +560,8 @@ core::Status L0MemoryCacheAdapter::StoreAsync(
                 completion(embedding.status());
                 return;
             }
+            const auto& origin = request_holder->origin;
+            if (origin.turn_embeddings) origin.turn_embeddings->Publish(self->embedding_, origin.text, embedding.value());
             completion(self->StoreWithEmbedding(
                 *request_holder, entry, std::move(embedding).value()));
         },

@@ -3,6 +3,7 @@
 #include "sqlite/sqlite_statement.h"
 #include "sqlite/sqlite_transaction.h"
 
+#include <algorithm>
 #include <array>
 
 namespace agent::semantic_cache {
@@ -244,6 +245,69 @@ core::Status SqliteL0SessionBatchMetadataStore::ReplaceTimestampIndex(
         if (auto status = insert.Step(); !status.ok()) return status.status();
         if (auto status = insert.Reset(); !status.ok()) return status;
         if (auto status = insert.ClearBindings(); !status.ok()) return status;
+    }
+    return transaction.Commit();
+}
+
+core::Status IL0SessionBatchMetadataStore::DeleteBatch(const L0SessionKey& key, std::int64_t timestamp) {
+    auto active = LoadActiveBatch(key);
+    if (!active.ok()) return active.status();
+    if (active.value() && active.value()->timestamp == timestamp) {
+        if (auto status = ClearActiveBatch(key); !status.ok()) return status;
+    }
+    auto index = LoadTimestampIndex(key);
+    if (!index.ok()) return index.status();
+    std::erase(index.value(), timestamp);
+    return ReplaceTimestampIndex(key, index.value());
+}
+
+core::Result<std::vector<L0BatchId>> SqliteL0SessionBatchMetadataStore::ListOwnerBatches(
+    const L0SessionKey& key) {
+    if (auto status = ValidateKey(key); !status.ok()) return status;
+    auto acquired = pool_->WaitAcquireReadFor(kAcquireTimeout);
+    if (!acquired.ok()) return acquired.status();
+    auto lease = std::move(acquired).value();
+    // 晋升中断后两表可能暂时同批，合并后只计一次，优先保留活跃标记。
+    auto prepared = lease.connection().Prepare(
+        "SELECT session_id,timestamp,MAX(active) FROM ("
+        "SELECT session_id,timestamp,0 AS active FROM l0_timestamp_index_v2 WHERE tenant_id=?1 AND user_id=?2 "
+        "UNION ALL SELECT session_id,timestamp,1 FROM l0_active_batch_v2 WHERE tenant_id=?1 AND user_id=?2"
+        ") GROUP BY timestamp,session_id ORDER BY timestamp,session_id");
+    if (!prepared.ok()) return prepared.status();
+    auto stmt = std::move(prepared).value();
+    if (auto status = stmt.BindText(1, key.tenant_id); !status.ok()) return status;
+    if (auto status = stmt.BindText(2, key.user_id); !status.ok()) return status;
+    std::vector<L0BatchId> batches;
+    while (true) {
+        auto step = stmt.Step();
+        if (!step.ok()) return step.status();
+        if (step.value() == storage::sqlite::SqliteStepResult::Done) break;
+        batches.push_back({{key.tenant_id, key.user_id, stmt.ColumnText(0)},
+                           stmt.ColumnInt64(1), stmt.ColumnInt64(2) != 0});
+    }
+    return batches;
+}
+
+core::Status SqliteL0SessionBatchMetadataStore::DeleteBatch(const L0SessionKey& key, std::int64_t timestamp) {
+    if (auto status = ValidateKey(key); !status.ok()) return status;
+    auto acquired = pool_->WaitAcquireWriteFor(kAcquireTimeout);
+    if (!acquired.ok()) return acquired.status();
+    auto lease = std::move(acquired).value();
+    auto& connection = lease.connection();
+    storage::sqlite::SqliteTransaction transaction(connection);
+    if (auto status = transaction.Begin(); !status.ok()) return status;
+    // 精确匹配批次，重试清理不会抹掉同会话后来创建的活跃行。
+    for (const auto& sql : {
+        "DELETE FROM l0_active_batch_v2 WHERE tenant_id=?1 AND user_id=?2 AND session_id=?3 AND timestamp=?4",
+        "DELETE FROM l0_timestamp_index_v2 WHERE tenant_id=?1 AND user_id=?2 AND session_id=?3 AND timestamp=?4"}) {
+        auto prepared = connection.Prepare(sql);
+        if (!prepared.ok()) return prepared.status();
+        auto stmt = std::move(prepared).value();
+        if (auto status = stmt.BindText(1, key.tenant_id); !status.ok()) return status;
+        if (auto status = stmt.BindText(2, key.user_id); !status.ok()) return status;
+        if (auto status = stmt.BindText(3, key.session_id); !status.ok()) return status;
+        if (auto status = stmt.BindInt64(4, timestamp); !status.ok()) return status;
+        if (auto step = stmt.Step(); !step.ok()) return step.status();
     }
     return transaction.Commit();
 }

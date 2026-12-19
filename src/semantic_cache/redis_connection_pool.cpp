@@ -1,4 +1,5 @@
 #include "redis_connection_pool.h"
+#include <algorithm>
 #include <iostream>
 
 namespace agent::semantic_cache {
@@ -68,6 +69,49 @@ core::Result<bool> RedisConnectionPool::HSet(const std::string& key, const std::
     } catch (const sw::redis::Error& e) {
         return core::Status::Error(core::ErrorCode::InternalError,
             std::string("HSET failed: ") + e.what());
+    }
+}
+
+core::Result<std::size_t> RedisConnectionPool::AppendBatchRecord(
+    const std::string& key, const std::string& value, bool creating, std::size_t ttl_seconds) {
+    if (auto status = EnsureConnected(); !status.ok()) return status;
+    // 同一条 Redis 命令内完成首次写入与 EXPIRE，避免断连留下永久 key。
+    static constexpr auto script = R"lua(
+        local n = redis.call('HLEN', KEYS[1])
+        if n == 0 and ARGV[2] == '0' then return 0 end
+        if n > 0 and ARGV[2] == '1' then return -1 end
+        redis.call('HSET', KEYS[1], tostring(n), ARGV[1])
+        if n == 0 and ARGV[3] ~= '0' then redis.call('EXPIRE', KEYS[1], ARGV[3]) end
+        return n + 1
+    )lua";
+    try {
+        auto count = redis_->eval<long long>(script, {key},
+            {value, creating ? "1" : "0", std::to_string(ttl_seconds)});
+        if (count < 0) return core::Status::Error(core::ErrorCode::FailedPrecondition, "L0 batch key already exists");
+        return static_cast<std::size_t>(count);
+    } catch (const sw::redis::Error& e) {
+        return core::Status::Error(core::ErrorCode::InternalError, std::string("L0 append failed: ") + e.what());
+    }
+}
+
+core::Result<std::vector<std::size_t>> RedisConnectionPool::HashLengths(const std::vector<std::string>& keys) {
+    if (auto status = EnsureConnected(); !status.ok()) return status;
+    std::vector<std::size_t> counts;
+    if (keys.empty()) return counts;
+    try {
+        // 历史库首次清理可能积压大量过期行，限制单次 pipeline 回复体积。
+        constexpr std::size_t batch_size = 256;
+        for (std::size_t offset = 0; offset < keys.size(); offset += batch_size) {
+            auto pipe = redis_->pipeline();
+            const auto size = std::min(batch_size, keys.size() - offset);
+            for (std::size_t i = 0; i < size; ++i) pipe.hlen(keys[offset + i]);
+            auto replies = pipe.exec();
+            for (std::size_t i = 0; i < size; ++i)
+                counts.push_back(static_cast<std::size_t>(replies.get<long long>(i)));
+        }
+        return counts;
+    } catch (const sw::redis::Error& e) {
+        return core::Status::Error(core::ErrorCode::InternalError, std::string("HLEN failed: ") + e.what());
     }
 }
 

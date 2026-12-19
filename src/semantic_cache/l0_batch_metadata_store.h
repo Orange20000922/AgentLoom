@@ -46,6 +46,12 @@ struct L0ActiveBatchState {
     std::size_t count = 0;
 };
 
+struct L0BatchId {
+    L0SessionKey key;
+    std::int64_t timestamp;
+    bool active;
+};
+
 class IL0SessionBatchMetadataStore {
 public:
     virtual ~IL0SessionBatchMetadataStore() = default;
@@ -67,6 +73,12 @@ public:
     virtual core::Status ReplaceTimestampIndex(
         const L0SessionKey& key,
         std::span<const std::int64_t> timestamps) = 0;
+
+    // 扩展接口保留旧元数据提供方的源兼容性；跨会话限额需要 owner 枚举能力。
+    virtual core::Result<std::vector<L0BatchId>> ListOwnerBatches(const L0SessionKey&) {
+        return core::Status::Error(core::ErrorCode::Unimplemented, "owner batch listing unavailable");
+    }
+    virtual core::Status DeleteBatch(const L0SessionKey& key, std::int64_t timestamp);
 };
 
 template <typename Provider>
@@ -101,6 +113,8 @@ public:
     core::Status ReplaceTimestampIndex(
         const L0SessionKey& key,
         std::span<const std::int64_t> timestamps) override;
+    core::Result<std::vector<L0BatchId>> ListOwnerBatches(const L0SessionKey& key) override;
+    core::Status DeleteBatch(const L0SessionKey& key, std::int64_t timestamp) override;
 
     std::string_view MigrationNamespace() const noexcept override;
     std::span<const storage::sqlite::SqliteMigrationStep>

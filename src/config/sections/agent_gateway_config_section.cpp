@@ -142,6 +142,10 @@ void LoadL0Memory(const Json& root, MultimodalServerOptions& options) {
     SetInt(*section, "l0_memory", "redis_port", options.l0_memory.redis_port, 1, 65535);
     SetPath(*section, "l0_memory", "sqlite_path", options.l0_memory.sqlite_path);
     SetSize(*section, "l0_memory", "max_cached_records", options.l0_memory.max_cached_records, 1);
+    SetSize(*section, "l0_memory", "batch_records", options.l0_memory.batch_records, 0);
+    SetSize(*section, "l0_memory", "max_records_per_session", options.l0_memory.max_records_per_session, 0);
+    SetSize(*section, "l0_memory", "max_records_per_owner", options.l0_memory.max_records_per_owner, 0);
+    SetSize(*section, "l0_memory", "batch_ttl_seconds", options.l0_memory.batch_ttl_seconds, 0);
     SetSize(*section, "l0_memory", "top_k", options.l0_memory.top_k, 1);
     SetSize(*section, "l0_memory", "candidate_multiplier", options.l0_memory.candidate_multiplier, 1);
     SetSize(*section, "l0_memory", "neighbors_per_hit", options.l0_memory.neighbors_per_hit, 0);

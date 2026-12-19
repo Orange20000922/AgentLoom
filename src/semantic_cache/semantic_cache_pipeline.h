@@ -178,6 +178,13 @@ core::Result<storage::CacheRecord> DeserializeCacheRecord(std::string_view buf);
 /// whatever matches the lifetime story you want.  This header just owns the
 /// composition; concrete types live in the .cpp.
 namespace cache_vector {
+
+struct L0BatchLimits {
+    std::size_t batch_records = 0;
+    std::size_t max_records_per_session = 0;
+    std::size_t max_records_per_owner = 0;
+    std::size_t batch_ttl_seconds = 604800;
+};
     
     enum class CacheMode{
         CONTEXT_WINDOW,
@@ -205,11 +212,13 @@ namespace cache_vector {
                 L0SessionKey session_key,
                 std::shared_ptr<RedisConnectionPool> redis_pool,
                 std::shared_ptr<IL0SessionBatchMetadataStore> metadata_store,
-                std::size_t max_cached_records = 1000);
+                std::size_t max_cached_records = 1000,
+                L0BatchLimits limits = {});
             VectorIndexManager(const VectorIndexManager&) = delete;
             VectorIndexManager& operator=(const VectorIndexManager&) = delete;
 
             core::Status AddRecord(const storage::CacheRecord& record);
+            core::Status CleanupBatches();
             core::Result<std::vector<storage::CacheRecord>> Search(const std::vector<float>& embedding, std::size_t top_k) override;
             core::Result<std::vector<ScoredCacheRecord>> SearchAllBatches(
                 const std::vector<float>& embedding,
@@ -234,8 +243,11 @@ namespace cache_vector {
             core::Status LoadActiveBatch();
             core::Status SaveActiveBatch();
             core::Status PromoteBatchToIndex();
+            core::Status AppendSessionRecord(const storage::CacheRecord& record);
+            core::Status PruneOwner(std::int64_t writing);
             std::string BuildBatchKey(std::int64_t timestamp) const;
             std::size_t max_cached_records_;
+            L0BatchLimits limits_{.batch_ttl_seconds = 0};
             L0SessionKey session_key_;
             bool session_scoped_key_ = false;
             std::string user_uuid_;

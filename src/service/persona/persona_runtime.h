@@ -35,6 +35,7 @@ struct RecalledContext {
     std::optional<ToolMemoryContext> recalled_tools;
     std::vector<ContextItem> items;
     ContextBudgetReport budget_report;
+    std::shared_ptr<::vector::TurnEmbeddingContext> turn_embeddings;
 };
 
 struct MemoryContextRequest {
@@ -46,6 +47,7 @@ struct MemoryContextRequest {
     std::string trace_id;
     std::span<const ConversationTurn> current_session_recent;
     std::size_t max_recent_turns = 10;
+    std::shared_ptr<::vector::TurnEmbeddingContext> turn_embeddings;
 };
 
 struct AsyncMemoryContextRequest {
@@ -57,6 +59,7 @@ struct AsyncMemoryContextRequest {
     std::string trace_id;
     std::vector<ConversationTurn> current_session_recent;
     std::size_t max_recent_turns = 10;
+    std::shared_ptr<::vector::TurnEmbeddingContext> turn_embeddings;
 };
 
 class IMemoryContextProvider {

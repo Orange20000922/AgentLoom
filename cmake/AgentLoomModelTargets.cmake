@@ -84,6 +84,7 @@ add_library(agent_vector STATIC
     src/vector/embedding_pipeline.h
     src/vector/embedding_batch_coordinator.cpp
     src/vector/embedding_batch_coordinator.h
+    src/vector/turn_embedding_context.h
     src/vector/vector_index.h
     src/vector/exact_vector_index.cpp
     src/vector/exact_vector_index.h

@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <array>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -91,6 +92,83 @@ TEST(L0BatchKeyTest, UsesCompleteOwnerAndUnixMillisecondSuffix) {
               "cache:v2:batch:tenant-a:user-a:*");
     EXPECT_NE(L0SessionKeyHash{}(key),
               L0SessionKeyHash{}(L0SessionKey{"tenant-b", "user-a", "session-a"}));
+}
+
+TEST(L0BatchMetadataStoreTest, RotatesExpiresAndEvictsPhysicalBatches) {
+    using namespace agent::semantic_cache;
+    auto redis = std::make_shared<RedisConnectionPool>(RedisPoolOptions{.port = "5000"});
+    if (auto status = redis->Start(); !status.ok()) GTEST_SKIP() << status.message();
+    auto pool = std::make_shared<SqliteConnectionPool>(SqliteConnectionPoolOptions{.path = TestPath().string()});
+    ASSERT_TRUE(pool->Start().ok());
+    auto metadata = std::make_shared<SqliteL0SessionBatchMetadataStore>(pool);
+    ASSERT_TRUE(metadata->EnsureSchema().ok());
+    const auto user = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const L0SessionKey a{"bounds", user, "a"}, b{"bounds", user, "b"};
+    cache_vector::L0BatchLimits limits{.batch_records = 2, .max_records_per_session = 3,
+        .max_records_per_owner = 4, .batch_ttl_seconds = 0};
+    cache_vector::VectorIndexManager first(a, redis, metadata, 100, limits);
+    cache_vector::VectorIndexManager second(b, redis, metadata, 100, limits);
+    storage::CacheRecord record;
+    record.embedding.assign(kExpectedEmbeddingDim, 0.1f);
+    ASSERT_TRUE(first.Store({record, record, record}).ok());
+    auto index = metadata->LoadTimestampIndex(a);
+    ASSERT_TRUE(index.ok());
+    ASSERT_EQ(index.value().size(), 1u);
+    const auto oldest = BuildL0BatchKey(a, index.value().front());
+    EXPECT_EQ(redis->HGetAll(oldest).value().size(), 2u);
+    ASSERT_TRUE(first.AddRecord(record).ok());
+    EXPECT_FALSE(redis->Exists(oldest).value());
+    index = metadata->LoadTimestampIndex(a);
+    ASSERT_EQ(index.value().size(), 1u);
+    const auto newer = BuildL0BatchKey(a, index.value().front());
+    ASSERT_TRUE(second.Store({record, record, record}).ok());
+    EXPECT_FALSE(redis->Exists(newer).value());
+    EXPECT_TRUE(metadata->LoadTimestampIndex(a).value().empty());
+    auto keys = redis->Scan(BuildL0BatchScanPattern(b));
+    ASSERT_EQ(keys.value().size(), 2u);
+    ASSERT_TRUE(redis->Del(keys.value()).ok());
+    ASSERT_TRUE(first.CleanupBatches().ok());
+    EXPECT_TRUE(metadata->ListOwnerBatches(a).value().empty());
+
+    // 第二次追加不应重置首次创建的 TTL；同时覆盖活跃与晋升后元数据的清理。
+    limits.batch_ttl_seconds = 2;
+    cache_vector::VectorIndexManager expiring(a, redis, metadata, 100, limits);
+    ASSERT_TRUE(expiring.AddRecord(record).ok());
+    const auto id = metadata->LoadActiveBatch(a).value().value().timestamp;
+    const auto key = BuildL0BatchKey(a, id);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    ASSERT_TRUE(expiring.AddRecord(record).ok());
+    ASSERT_EQ(redis->HGetAll(key).value().size(), 2u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    EXPECT_FALSE(redis->Exists(key).value());
+    ASSERT_TRUE(expiring.CleanupBatches().ok());
+    EXPECT_TRUE(metadata->LoadTimestampIndex(a).value().empty());
+    EXPECT_TRUE(metadata->DeleteBatch(a, id).ok());
+
+    // 多个短会话均未写满时也受 owner 上限约束；被封批的旧实例再次写入不能复活旧索引。
+    limits = {.batch_records = 8, .max_records_per_owner = 3, .batch_ttl_seconds = 0};
+    cache_vector::VectorIndexManager left(a, redis, metadata, 100, limits);
+    cache_vector::VectorIndexManager right(b, redis, metadata, 100, limits);
+    for (int i = 0; i < 64; ++i) {
+        ASSERT_TRUE((i % 2 ? left : right).AddRecord(record).ok());
+        auto remaining = metadata->ListOwnerBatches(a);
+        ASSERT_TRUE(remaining.ok());
+        std::vector<std::string> physical;
+        for (const auto& batch : remaining.value())
+            physical.push_back(BuildL0BatchKey(batch.key, batch.timestamp));
+        auto lengths = redis->HashLengths(physical);
+        ASSERT_TRUE(lengths.ok());
+        std::size_t total = 0;
+        for (auto count : lengths.value()) total += count;
+        EXPECT_GT(total, 0u);
+        EXPECT_LE(total, 3u);
+        auto scanned = redis->Scan(BuildL0OwnerBatchScanPattern(a.tenant_id, user));
+        ASSERT_TRUE(scanned.ok());
+        EXPECT_EQ(scanned.value().size(), physical.size());
+    }
+    auto remaining = redis->Scan(BuildL0OwnerBatchScanPattern(a.tenant_id, user));
+    ASSERT_TRUE(redis->Del(remaining.value()).ok());
+    pool->Close();
 }
 
 TEST(L0BatchMetadataStoreTest, RedisV2BatchesRemainIsolatedAcrossSessions) {

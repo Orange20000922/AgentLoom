@@ -265,6 +265,7 @@ struct PersonaRuntime::AsyncTurnOperation final {
     PersonaRuntime* owner = nullptr;
     SessionState session;
     ChatRequest request;
+    const std::shared_ptr<::vector::TurnEmbeddingContext> turn_embeddings = std::make_shared<::vector::TurnEmbeddingContext>();
     const bool emotion_enable;
     std::shared_ptr<std::optional<ChatResponse>> response_holder;
     SessionManager::SessionTurnAsyncFinish finish;
@@ -562,6 +563,7 @@ core::Result<PersonaRuntime::PreparedChat> PersonaRuntime::PrepareChat(SessionSt
     const auto memory_start = std::chrono::steady_clock::now();
     std::vector<ConversationTurn> recent_copy(session.recent_history.begin(), session.recent_history.end());
     MemoryContextRequest memory_req;
+    memory_req.turn_embeddings = std::make_shared<::vector::TurnEmbeddingContext>();
     memory_req.session_id = session.session_id;
     memory_req.tenant_id = session.tenant_id;
     memory_req.user_uuid = session.user_uuid;
@@ -584,6 +586,7 @@ core::Result<PersonaRuntime::PreparedChat> PersonaRuntime::PrepareChat(SessionSt
                      memory.status().message());
         return memory.status();
     }
+    memory.value().turn_embeddings = memory_req.turn_embeddings;
     auto after_memory = PrepareChatBeforeEmotion(
         session,
         std::move(prepared.request),
@@ -621,6 +624,7 @@ core::Result<PersonaRuntime::PreparedChat> PersonaRuntime::PrepareChatBeforeEmot
     }
     if (tool_memory_provider_ && !prepared.memory.tool_lookup_done) {
         ToolMemoryQuery tool_query;
+        tool_query.turn_embeddings = prepared.memory.turn_embeddings;
         tool_query.session_id = session.session_id;
         tool_query.user_uuid = session.user_uuid;
         tool_query.persona_id = session.persona_id;
@@ -900,6 +904,7 @@ core::Result<ChatResponse> PersonaRuntime::CompleteWithLlm(SessionState& session
         if (auto status = AppendToolResults(prepared, prepared.tool_plan.prefetch, std::move(results).value()); !status.ok())
             return status;
     }
+    const auto turn_embeddings = prepared.memory.turn_embeddings;
     const auto turn_user_input = prepared.request.user_input;
     const auto turn_context_id = prepared.request.context_id;
     const auto io_stage_start = std::chrono::steady_clock::now();
@@ -1008,6 +1013,7 @@ core::Result<ChatResponse> PersonaRuntime::CompleteWithLlm(SessionState& session
     }
     auto value = std::move(finalized).value();
     ConversationTurn turn;
+    turn.turn_embeddings = turn_embeddings;
     turn.user_input = turn_user_input;
     turn.emotion = value.response.user_emotion.emotion.primary;
     turn.intensity = value.response.user_emotion.emotion.intensity;
@@ -1098,6 +1104,7 @@ core::Status PersonaRuntime::StartAsyncMemoryLookup(
             operation->session.recent_history.begin(),
             operation->session.recent_history.end());
         MemoryContextRequest request;
+        request.turn_embeddings = operation->turn_embeddings;
         request.session_id = operation->session.session_id;
         request.tenant_id = operation->session.tenant_id;
         request.user_uuid = operation->session.user_uuid;
@@ -1115,6 +1122,7 @@ core::Status PersonaRuntime::StartAsyncMemoryLookup(
     }
 
     AsyncMemoryContextRequest memory_request;
+    memory_request.turn_embeddings = operation->turn_embeddings;
     memory_request.session_id = operation->session.session_id;
     memory_request.tenant_id = operation->session.tenant_id;
     memory_request.user_uuid = operation->session.user_uuid;
@@ -1144,13 +1152,15 @@ void PersonaRuntime::OnAsyncMemoryCompleted(
     const std::shared_ptr<AsyncTurnOperation>& operation,
     std::chrono::steady_clock::time_point memory_start,
     core::Result<RecalledContext> memory) noexcept {
+    if (memory.ok()) memory.value().turn_embeddings = operation->turn_embeddings;
     if (memory.ok() && tool_memory_provider_ && !memory.value().tool_lookup_done) {
         if (!operation->Transition(AsyncTurnPhase::MemoryLookupPending, AsyncTurnPhase::ToolLookupPending)) return;
         try {
         auto holder = std::make_shared<RecalledContext>(std::move(memory).value());
         holder->tool_lookup_done = true;
         ToolMemoryQuery query{operation->session.session_id, operation->session.user_uuid,
-            operation->session.persona_id, operation->request.trace_id, operation->request.user_input};
+            operation->session.persona_id, operation->request.trace_id, operation->request.user_input,
+            operation->turn_embeddings};
         auto delivered = std::make_shared<std::atomic<bool>>(false);
         auto complete = [this, operation, memory_start, holder, delivered](core::Result<ToolMemoryContext> tools) mutable {
             if (delivered->exchange(true)) return;
@@ -1338,7 +1348,7 @@ void PersonaRuntime::OnAsyncLlmCompleted(
                     .persona_id = operation->persona_id,
                     .valence = completed_holder->emotion_state.state().valence,
                     .arousal = completed_holder->emotion_state.state().arousal,
-                    .turn_id = operation->turn_id},
+                    .turn_id = operation->turn_id, .turn_embeddings = operation->turn_embeddings},
                 completed_holder->response.trace_id,
                 [this, operation, completed_holder](core::Status status) mutable {
                     OnAsyncMemoryAdmissionCompleted(
@@ -1372,7 +1382,7 @@ void PersonaRuntime::OnAsyncLlmCompleted(
                 .persona_id = operation->persona_id,
                 .valence = completed_holder->emotion_state.state().valence,
                 .arousal = completed_holder->emotion_state.state().arousal,
-                .turn_id = operation->turn_id};
+                .turn_id = operation->turn_id, .turn_embeddings = operation->turn_embeddings};
             auto status = memory_provider_->AdmitTurn(
                 operation->session.session_id,
                 operation->session.tenant_id,

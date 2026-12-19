@@ -231,6 +231,10 @@ struct L0MemoryConfigOptions {
     int64_t max_age_seconds = 604800;
     std::size_t max_payload_bytes = 64 * 1024;
     std::string user_uuid = "e2e-l0";
+    std::size_t batch_records = 0;
+    std::size_t max_records_per_session = 0;
+    std::size_t max_records_per_owner = 0;
+    std::size_t batch_ttl_seconds = 604800;
 };
 
 struct DocumentLlmChunkCacheConfigOptions {
