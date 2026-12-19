@@ -15,7 +15,29 @@ namespace agent::service::gateway {
 namespace {
 
 PersonaGatewayServerDependencies ResolveSkillToolCallingDependencies(
-    PersonaGatewayServerDependencies dependencies) {
+    PersonaGatewayServerDependencies dependencies, persona::SessionManager& sessions,
+    core::ThreadPool& compute, std::shared_ptr<persona::EmotionSkillExecutor>& emotion_executor) {
+    // 在 Server 拥有的会话与计算池就绪后装配；宿主自定义的工厂/协调器优先。
+    if (!dependencies.skill_tool_coordinator && !dependencies.skill_executor_factory && dependencies.skill_registry) {
+        auto emotion = dependencies.skill_registry->Find("persona.emotion");
+        if (emotion.ok() && emotion.value()) {
+            auto factory = std::make_shared<skill::InMemorySkillExecutorFactory>();
+            emotion_executor = std::make_shared<persona::EmotionSkillExecutor>(sessions, dependencies.emotion_analyzer, compute);
+            auto status = factory->RegisterReference("native", "persona.emotion", emotion_executor);
+            if (!status.ok()) {
+                core::LoggerAdapter::ForModule("gateway").error("emotion registration failed: {}", status.message());
+                return dependencies;
+            }
+            dependencies.skill_executor_factory = factory;
+            // 未开放有状态 Skill HTTP 功能时，工具调用仍需独立的执行生命周期。
+            if (!dependencies.skill_session_manager) {
+                auto invocation = std::make_shared<skill::SkillInvocationService>(dependencies.skill_registry,
+                    factory, std::make_shared<persona::SkillSessionManager>());
+                dependencies.skill_tool_coordinator = std::make_shared<skill::SkillToolCallCoordinator>(
+                    dependencies.skill_registry, std::move(invocation));
+            }
+        }
+    }
     // 共享已装配的 Registry 和 Skill Session，避免工具调用与 HTTP Skill 生命周期分裂。
     if (!dependencies.skill_tool_coordinator && dependencies.skill_registry &&
         dependencies.skill_session_manager) {
@@ -173,7 +195,6 @@ PersonaGatewayServer::PersonaGatewayServer(PersonaGatewayServerOptions options,
                                            PersonaGatewayServerDependencies dependencies,
                                            core::LoggerAdapter logger)
     : options_(std::move(options)),
-      dependencies_(ResolveSkillToolCallingDependencies(std::move(dependencies))),
       logger_(std::move(logger)),
       compute_pool_(ResolvePoolOptions(
           options_.compute_pool,
@@ -185,6 +206,7 @@ PersonaGatewayServer::PersonaGatewayServer(PersonaGatewayServerOptions options,
           "gateway-io-pool")),
       llm_pool_(ResolveLlmPoolOptions(options_)),
       sessions_(compute_pool_, io_pool_, options_.session, logger_, &llm_pool_),
+      dependencies_(ResolveSkillToolCallingDependencies(std::move(dependencies), sessions_, compute_pool_, emotion_executor_)),
       runtime_(sessions_,
                dependencies_.memory_provider,
                dependencies_.emotion_analyzer,
@@ -422,6 +444,7 @@ core::Status PersonaGatewayServer::ConfigureLifecycle() {
         "sessions",
         []() { return core::Status::Ok(); },
         [this](std::chrono::steady_clock::time_point) {
+            if (emotion_executor_) emotion_executor_->Stop();
             sessions_.Shutdown();
             runtime_.Shutdown();
             return core::Status::Ok();

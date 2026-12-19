@@ -7,6 +7,7 @@
 #include "persona_gateway_server.h"
 #include "../../skill/skill_registry.h"
 #include "grpc_emotion_analyzer.h"
+#include "emotion_skill_executor.h"
 #include "emotion_fusion_analyzer.h"
 #include "semantic_cache_types.h"
 #include "document_llm_chunk_cache.h"
@@ -1142,6 +1143,13 @@ int main(int argc, char** argv) {
             if (auto status = skill_registry->RegisterAll(config.skill_manifests); !status.ok()) {
                 logging::Shutdown();
                 return Fail("Skill manifest registration: " + status.message());
+            }
+            if (config.emotion_analyzer.enabled) {
+                auto status = skill_registry->Register(agent::service::persona::DefaultEmotionSkillManifest());
+                if (!status.ok()) {
+                    logging::Shutdown();
+                    return Fail("Emotion skill registration: " + status.message());
+                }
             }
         }
         dependencies.skill_registry = skill_registry;

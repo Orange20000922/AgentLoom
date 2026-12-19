@@ -25,6 +25,7 @@ struct SkillExecutionRequest {
     std::string trace_id;
     // executor 以此标识 Cancel 的资源；模型 call_id 只用于协议关联，不能作全局资源 ID。
     std::string execution_id;
+    std::string user_input;  // 可信会话输入，不依赖模型复述。
 };
 
 struct SkillExecutionCallbacks {
@@ -118,6 +119,8 @@ struct SkillToolCallContext {
     std::shared_ptr<ISkillDeadlineScheduler> deadline_scheduler;
     std::stop_token cancellation;
     std::vector<std::string> required_tool_names;
+    std::string user_input;
+    bool emotion_enable = true;
 };
 
 // 业务身份、审批发布、来源版本和引用由消费者校验；此接口不拥有 Session 或调度资源。

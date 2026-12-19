@@ -9,6 +9,7 @@
 #include "http_server.h"
 #include "static_file_handler.h"
 #include "thread_pool.h"
+#include "emotion_skill_executor.h"
 #include "../../skill/skill_registry.h"
 
 #include <chrono>
@@ -156,13 +157,14 @@ private:
     void ShutdownDocumentStore();
 
     PersonaGatewayServerOptions options_;
-    PersonaGatewayServerDependencies dependencies_;
     core::LoggerAdapter logger_;
     core::ThreadPool compute_pool_;
     core::ThreadPool io_pool_;
     // 与通用 IO pool 隔离的 Persona/LLM 等待池；其 scheduler 仍复用 Session affinity 配额语义。
     core::ThreadPool llm_pool_;
     persona::SessionManager sessions_;
+    std::shared_ptr<persona::EmotionSkillExecutor> emotion_executor_;
+    PersonaGatewayServerDependencies dependencies_;
     persona::PersonaRuntime runtime_;
     ClassroomScheduler classroom_scheduler_;
     /// Auth 与 Persona metadata 共享同一 SQLite pool，保证同一数据库内严格单写。

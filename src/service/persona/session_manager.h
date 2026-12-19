@@ -124,6 +124,11 @@ struct SessionThreadPoolStats {
     core::ThreadPoolStats llm;
 };
 
+struct CachedUserEmotion {
+    std::string user_input;
+    EmotionInfo emotion;
+};
+
 struct SessionState {
     std::string session_id;
     std::string tenant_id = "default";
@@ -138,6 +143,8 @@ struct SessionState {
     std::deque<ConversationTurn> recent_history;
     std::shared_ptr<const PersonalityConfig> personality;
     EmotionStateTracker emotion_state;
+    std::uint64_t emotion_processed_turn_count = 0;
+    std::optional<CachedUserEmotion> cached_user_emotion;
     std::shared_ptr<const PromptBuilder> prompt_builder;
     SessionMetrics metrics;
     std::size_t max_recent_turns = 20;
@@ -148,16 +155,24 @@ struct SessionTurnSnapshot {
     SessionState state;
 };
 
-// 只在成功提交后派发；回写闭包由 SessionManager 构造，不暴露可变会话。
-using EmotionEvidenceSink = std::function<void(const EmotionInfo&)>;
-using PostTurnEmotion = std::function<void(core::ThreadPool&, EmotionEvidenceSink)>;
+// 只复制最后一轮及推理所需的不可变配置，锁外推进 OU。
+struct EmotionSkillSnapshot {
+    std::shared_ptr<const PersonalityConfig> personality;
+    std::shared_ptr<const PromptBuilder> prompt_builder;
+    EmotionStateTracker emotion_state;
+    std::uint64_t emotion_processed_turn_count = 0;
+    std::uint64_t committed_turn_count = 0;
+    std::optional<ConversationTurn> last_committed_turn;
+    std::uint64_t skipped_turns = 0;
+    std::optional<CachedUserEmotion> cached_user_emotion;
+};
 
 struct SessionTurnCommit {
     std::string trace_id;
     ConversationTurn turn;
-    EmotionStateTracker emotion_state;
+    std::optional<EmotionStateTracker> emotion_state;
     std::chrono::milliseconds latency{0};
-    PostTurnEmotion post_emotion;
+    bool emotion_enable = true;
 };
 
 struct SessionTurnReceipt {
@@ -218,6 +233,11 @@ public:
 
     core::Result<SessionSnapshot> CreateSession(CreateSessionRequest request) override;
     core::Result<SessionSnapshot> GetSessionSnapshot(std::string_view session_id) const override;
+    core::Result<EmotionSkillSnapshot> ReadEmotionSnapshot(std::string_view session_id) const;
+    core::Result<EmotionState> CommitEmotionUpdate(std::string_view session_id,
+        std::uint64_t expected_processed_turn_count, std::uint64_t new_processed_turn_count,
+        EmotionStateTracker updated_tracker);
+    core::Status CacheUserEmotion(std::string_view session_id, std::string user_input, EmotionInfo emotion);
     core::Status CloseSession(std::string_view session_id, std::string_view trace_id = {}) override;
     core::Status TouchSession(std::string_view session_id, std::string_view trace_id = {}) override;
     core::Status HoldReclamationUntil(
@@ -283,8 +303,6 @@ private:
         std::vector<std::weak_ptr<TurnOperation>> queued_turns;
     };
 
-    void DispatchPostEmotion(const std::shared_ptr<SessionSlot>& slot, std::string session_id,
-                             SessionTurnReceipt receipt, PostTurnEmotion post) noexcept;
 
     struct ResourceAccounting {
         std::atomic<std::size_t> resident_sessions{0};

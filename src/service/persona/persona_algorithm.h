@@ -114,7 +114,6 @@ public:
     EmotionStateSnapshot Snapshot() const override;
 
     void DecayTurn();
-    void AddReplyEvidence(std::string_view label, double intensity);
     static const std::unordered_map<std::string, EmotionVa>& EmotionMap();
     static const std::unordered_map<std::string, std::string>& StateHintMap();
     static std::string StateToLabel(double valence, double arousal);
@@ -156,7 +155,7 @@ struct EmotionAnalysis {
 struct EmotionPromptConfig {
     std::map<std::string, std::string> emotion_map;
     std::map<std::string, double> emotion_reliability;
-    std::map<std::string, double> confidence_thresholds{{"strong", 0.5}, {"weak", 0.3}};
+    std::map<std::string, double> confidence_thresholds{{"strong", 0.2}, {"weak", 0.15}};
     std::map<std::string, double> intensity_levels{{"high_min", 0.7}};
 };
 

@@ -27,8 +27,8 @@ add_library(agent_agent_runtime STATIC
     src/service/persona/session_persistence_contracts.h
     src/service/persona/gateway_session_affinity_scheduler.cpp
     src/service/persona/gateway_session_affinity_scheduler.h
-    src/service/persona/emotion_prefetch_skill.h
-    src/service/persona/emotion_prefetch_skill.cpp
+    src/service/persona/emotion_skill_executor.h
+    src/service/persona/emotion_skill_executor.cpp
     src/service/persona/persona_runtime.cpp
     src/service/persona/persona_runtime_llm_async.cpp
     src/service/persona/persona_runtime_tools.cpp
@@ -390,6 +390,7 @@ if(BERT_BUILD_TESTS)
         tests/service/agent_task_runtime_test.cpp
         tests/service/persona_algorithm_test.cpp
         tests/service/session_persistence_contract_test.cpp
+        tests/service/emotion_skill_executor_test.cpp
         tests/service/persona_runtime_test.cpp
         tests/service/semantic_memory_context_provider_test.cpp
         tests/service/emotion_fusion_analyzer_test.cpp
