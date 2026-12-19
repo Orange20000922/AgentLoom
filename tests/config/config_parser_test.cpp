@@ -1294,3 +1294,20 @@ TEST(ConfigPersonaGatewaySectionTest, LoadsPerSourceBudgetsAndRejectsZeroLimit) 
     WriteFile(path, R"({"persona_gateway":{"context_budgets":{"l3":{"max_bytes":0}}}})");
     EXPECT_THROW(Parse({"server", "--llm", "llm.gguf", "--config", path.string()}), std::runtime_error);
 }
+
+TEST(ConfigEmbeddingSectionTest, AllowsOptionalExpectedSpaceIdForRemoteTarget) {
+    ScopedTempDirectory tmp("remote_embedding_optional_space");
+    const auto path = tmp.path() / "config.json";
+    WriteFile(path, R"({"embedding":{"grpc_target":"inference:50051","expected_dimension":384,"expected_space_id":""}})");
+    auto empty_space = Parse({"server", "--llm", "llm.gguf", "--config", path.string()});
+    EXPECT_EQ(empty_space.embedding.grpc_target, "inference:50051");
+    EXPECT_EQ(empty_space.embedding.expected_dimension, 384);
+    EXPECT_TRUE(empty_space.embedding.expected_space_id.empty());
+
+    WriteFile(path, R"({"embedding":{"grpc_target":"inference:50051","expected_dimension":384,"expected_space_id":"space-from-json"}})");
+    auto pinned = Parse({"server", "--llm", "llm.gguf", "--config", path.string()});
+    EXPECT_EQ(pinned.embedding.expected_space_id, "space-from-json");
+
+    WriteFile(path, R"({"embedding":{"grpc_target":"inference:50051","expected_dimension":0}})");
+    EXPECT_THROW(Parse({"server", "--llm", "llm.gguf", "--config", path.string()}), std::runtime_error);
+}

@@ -97,8 +97,8 @@ bool EmbeddingConfigSection::LoadCli(CliCursor& cursor, MultimodalServerOptions&
 void EmbeddingConfigSection::Validate(MultimodalServerOptions& options) const {
     // Embedding 模型是可选的，只有在配置了路径时才验证
     if (!options.embedding.grpc_target.empty()) {
-        if (options.embedding.expected_dimension <= 0 || options.embedding.expected_space_id.empty())
-            throw std::runtime_error("remote embedding requires expected_dimension and expected_space_id");
+        if (options.embedding.expected_dimension <= 0)
+            throw std::runtime_error("remote embedding requires positive expected_dimension");
         if (options.embedding.pooling_strategy != "mean" && options.embedding.pooling_strategy != "cls")
             throw std::runtime_error("unsupported remote embedding pooling");
     }

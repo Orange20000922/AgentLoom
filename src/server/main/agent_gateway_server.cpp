@@ -1068,6 +1068,10 @@ int main(int argc, char** argv) {
             if (!loaded.ok()) return Fail("embedding model: " + loaded.status().message());
             embedding_model = std::move(loaded).value();
         } else {
+            if (config.embedding.expected_space_id.empty()) {
+                logging::Shutdown();
+                return Fail("remote embedding requires embedding.expected_space_id");
+            }
             config.l3_memory.embedding_fingerprint = config.embedding.expected_space_id;
         }
         auto turn_pipeline = CreateEmbeddingPipeline(config, embedding_model);
