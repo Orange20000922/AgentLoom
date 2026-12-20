@@ -127,7 +127,7 @@ if [[ "$current_vcpkg_commit" != "$vcpkg_baseline" ]]; then
     git -C "$VCPKG_ROOT" fetch --no-tags origin "$vcpkg_baseline"
     git -C "$VCPKG_ROOT" checkout --detach FETCH_HEAD
 fi
-"$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+bash "$REPO_ROOT/.github/scripts/bootstrap-vcpkg-with-retry.sh" "$VCPKG_ROOT"
 
 triplet_file="$REPO_ROOT/triplets/ci/$VCPKG_TRIPLET.cmake"
 [[ -f "$triplet_file" ]] || fail "versioned Linux triplet not found: $triplet_file"
