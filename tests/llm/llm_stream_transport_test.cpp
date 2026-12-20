@@ -151,6 +151,64 @@ TEST(LlmStreamTransportTest, EmitsFirstDeltaBeforeProviderEndAcrossRealHttpChunk
     EXPECT_EQ(deltas.load(), 2);
 }
 
+TEST(LlmStreamTransportTest, IgnoresPostTerminalChoiceDeltaAndCompletesImmediatelyOnDone) {
+    // 1. finish_reason 之后出现迟到 choice delta，再收到 [DONE] 后正常完成。
+    {
+        RawServer server({{kHeaders + WireChunk(Delta("answer", "stop")) +
+                           WireChunk(Delta("late-duplicate")) +
+                           WireChunk("data: [DONE]\n\n") + "0\r\n\r\n"}});
+        Clients clients(server.Url());
+        std::promise<core::Result<llm::ChatCompletionResponse>> complete;
+        auto future = complete.get_future();
+        std::atomic<int> completed_events{0};
+        auto submitted = clients.llm->CompleteStreamingAsync({}, [&](const auto& event) {
+            if (event.kind == llm::LlmStreamEventKind::GenerationCompleted) ++completed_events;
+            return core::Status::Ok();
+        }, [&](auto response) { complete.set_value(std::move(response)); });
+        ASSERT_TRUE(submitted.ok());
+        ASSERT_EQ(future.wait_for(2s), std::future_status::ready);
+        auto result = future.get();
+        ASSERT_TRUE(result.ok()) << result.status().message();
+        EXPECT_EQ(result.value().content, "answer");
+        EXPECT_EQ(completed_events.load(), 1);
+    }
+
+    // 2. [DONE] 后上游挂起连接或延迟吐尾帧时，立即完成回合且不受超时或尾帧影响。
+    {
+        RawServer server({
+            {kHeaders + WireChunk(Delta("fast-done", "stop")) + WireChunk("data: [DONE]\n\n")},
+            {WireChunk(Delta("too-late")) + "0\r\n\r\n", 500ms},
+        });
+        Clients clients(server.Url(), 150);
+        std::promise<core::Result<llm::ChatCompletionResponse>> complete;
+        auto future = complete.get_future();
+        auto submitted = clients.llm->CompleteStreamingAsync({}, [](const auto&) {
+            return core::Status::Ok();
+        }, [&](auto response) { complete.set_value(std::move(response)); });
+        ASSERT_TRUE(submitted.ok());
+        ASSERT_EQ(future.wait_for(2s), std::future_status::ready);
+        auto result = future.get();
+        ASSERT_TRUE(result.ok()) << result.status().message();
+        EXPECT_EQ(result.value().content, "fast-done");
+    }
+
+    // 3. 上游发送 finish_reason 后直接结束 HTTP 流（省略 [DONE]），正常收口完成。
+    {
+        RawServer server({{kHeaders + WireChunk(Delta("eof-done", "stop")) + "0\r\n\r\n"}});
+        Clients clients(server.Url());
+        std::promise<core::Result<llm::ChatCompletionResponse>> complete;
+        auto future = complete.get_future();
+        auto submitted = clients.llm->CompleteStreamingAsync({}, [](const auto&) {
+            return core::Status::Ok();
+        }, [&](auto response) { complete.set_value(std::move(response)); });
+        ASSERT_TRUE(submitted.ok());
+        ASSERT_EQ(future.wait_for(2s), std::future_status::ready);
+        auto result = future.get();
+        ASSERT_TRUE(result.ok()) << result.status().message();
+        EXPECT_EQ(result.value().content, "eof-done");
+    }
+}
+
 TEST(LlmStreamTransportTest, RejectsMalformedChunkTruncatedHttpAndIncompleteSseWithoutRetry) {
     const std::vector<std::string> broken{
         "xyz\r\nnot-a-chunk\r\n", "20\r\nshort", WireChunk(Delta("partial")) + "0\r\n\r\n",

@@ -35,8 +35,16 @@ public:
 
     core::Result<ChatCompletionResponse> Finish() override {
         if (!status_.ok()) return status_;
-        if (auto status = framing_.Finish(); !status.ok()) return status;
-        if (!done_ || !response_) return Corrupt("LLM stream ended without [DONE] and finish_reason");
+        if (done_ && response_) return *response_;
+        if (auto status = framing_.Finish(); !status.ok()) {
+            // 已收到终态 finish_reason 时忽略流尾未闭合的残余字节；未达终态仍按截断报错。
+            if (!finished_choice_) return status;
+        }
+        if (!done_) {
+            if (!finished_choice_) return Corrupt("LLM stream ended without [DONE] and finish_reason");
+            if (auto status = Complete(); !status.ok()) return status;
+        }
+        if (!response_) return Corrupt("LLM stream ended without [DONE] and finish_reason");
         return *response_;
     }
 
@@ -152,9 +160,18 @@ private:
     }
 
     core::Status OnEvent(const net::SseEvent& event) {
-        if (done_) return Corrupt("LLM data arrived after [DONE]");
+        // 已在 [DONE] 完成终态收口：忽略后续任何尾帧，不重复发送完成事件也不中断回合。
+        if (done_) return core::Status::Ok();
         if (event.data == "[DONE]") return Complete();
         const auto chunk = Json::parse(event.data, nullptr, false);
+        if (finished_choice_) {
+            // 已收到 choice 终态 finish_reason：保留独立或附带合法 usage 快照，
+            // 忽略上游代理竞态/重复吐出的后续 choice delta 或空帧。
+            if (chunk.is_object() && chunk.contains("usage") && !chunk["usage"].is_null()) {
+                return Usage(chunk["usage"]);
+            }
+            return core::Status::Ok();
+        }
         if (!chunk.is_object() || chunk.contains("error")) return Corrupt("malformed LLM stream chunk");
         if (auto status = Metadata(chunk, "id", id_); !status.ok()) return status;
         if (auto status = Metadata(chunk, "model", model_); !status.ok()) return status;
@@ -163,10 +180,10 @@ private:
         if (choices.size() > 1) return Corrupt("LLM stream has multiple choices");
         if (!choices.empty()) {
             const auto& choice = choices[0];
-            if (finished_choice_ || !choice.is_object() || !choice.contains("index") ||
+            if (!choice.is_object() || !choice.contains("index") ||
                 !choice["index"].is_number_integer() || choice["index"] != 0 ||
                 !choice.contains("delta") || !choice["delta"].is_object())
-                return Corrupt("invalid or post-terminal LLM choice delta");
+                return Corrupt("invalid LLM choice delta");
             saw_choice_ = true;
             const auto& delta = choice["delta"];
             if (delta.contains("role") && delta["role"] != "assistant") return Corrupt("invalid LLM delta role");
