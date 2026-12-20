@@ -77,15 +77,12 @@ TEST(LlmStreamDecoderTest, ToolArgumentsAreAssembledAndOnlyCompletedObjectsAccep
         "data: [DONE]\n\n").code(), core::ErrorCode::DataLoss);
 }
 
-TEST(LlmStreamDecoderTest, RejectsCorruptionMissingTerminalsAndPostDoneData) {
+TEST(LlmStreamDecoderTest, RejectsCorruptionAndMissingTerminalsBeforeFinishReason) {
     const std::vector<std::string> corrupt{
         "data: {bad}\n\n", "data: []\n\n", "data: [DONE]\n\n",
         Chunk({{"content", 3}}), Chunk({{"role", "user"}}),
+        Chunk({{"content", "hello"}}),
         Chunk({{"content", "hello"}}) + "data: [DONE]\n\n",
-        Chunk({{"content", "hello"}}, "stop"),
-        Chunk({{"content", "hello"}}, "stop") + "data: [DONE]\n", // 完整事件必须有空行。
-        TextStream() + "data: [DONE]\n\n",
-        Chunk({{"content", "hello"}}, "stop") + Chunk({{"content", "late"}}),
         "data: {\"choices\":[{\"index\":-1,\"delta\":{}}]}\n\n",
         "data: {\"choices\":[],\"usage\":{\"total_tokens\":-1}}\n\n",
         "data: {\"choices\":[],\"usage\":{\"total_tokens\":18446744073709551615}}\n\n",
@@ -98,6 +95,58 @@ TEST(LlmStreamDecoderTest, RejectsCorruptionMissingTerminalsAndPostDoneData) {
         if (status.ok()) EXPECT_FALSE(decoder->Finish().ok()) << bytes;
         else EXPECT_EQ(status.code(), core::ErrorCode::DataLoss) << bytes;
     }
+}
+
+TEST(LlmStreamDecoderTest, IgnoresPostTerminalFramesAndCompletesOnceOnTerminalState) {
+    // 1. finish_reason 之后代理竞态吐出的迟到 choice delta 被忽略，且保留附带 usage。
+    {
+        std::vector<LlmStreamEvent> events;
+        LlmProtocolContext context;
+        context.event_sink = [&](const auto& event) { events.push_back(event); return core::Status::Ok(); };
+        const std::string late_usage_with_choice =
+            "data: {\"id\":\"generation\",\"model\":\"fake\","
+            "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ignored\"},\"finish_reason\":null}],"
+            "\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}\n\n";
+        auto decoder = Decoder(context);
+        ASSERT_TRUE(decoder->Feed(
+            Chunk({{"content", "hello"}}, "stop") +
+            Chunk({{"content", "late"}}) +
+            late_usage_with_choice +
+            "data: [DONE]\n\n" +
+            "data: [DONE]\n\n" +
+            Chunk({{"content", "after-done"}})).ok());
+        auto result = decoder->Finish();
+        ASSERT_TRUE(result.ok()) << result.status().message();
+        EXPECT_EQ(result.value().content, "hello");
+        EXPECT_EQ(result.value().total_tokens, 7);
+        int completed_count = 0;
+        for (const auto& event : events) {
+            if (event.kind == LlmStreamEventKind::GenerationCompleted) ++completed_count;
+        }
+        EXPECT_EQ(completed_count, 1);
+    }
+
+    // 2. 已收到合法 finish_reason 但上游未发送 [DONE]（或 [DONE] 缺少尾空行）时，Finish 自动收口并完成校验。
+    for (const std::string& bytes : {
+             Chunk({{"content", "hello"}}, "stop"),
+             Chunk({{"content", "hello"}}, "stop") + "data: [DONE]\n",
+         }) {
+        std::vector<LlmStreamEvent> events;
+        LlmProtocolContext context;
+        context.event_sink = [&](const auto& event) { events.push_back(event); return core::Status::Ok(); };
+        auto decoder = Decoder(context);
+        ASSERT_TRUE(decoder->Feed(bytes).ok());
+        auto result = decoder->Finish();
+        ASSERT_TRUE(result.ok()) << result.status().message();
+        EXPECT_EQ(result.value().content, "hello");
+        ASSERT_FALSE(events.empty());
+        EXPECT_EQ(events.back().kind, LlmStreamEventKind::GenerationCompleted);
+    }
+
+    // 3. 即使省略 [DONE]，终态为 length 仍走统一 DecodeResponse 截断校验。
+    auto truncated = Decoder();
+    ASSERT_TRUE(truncated->Feed(Chunk({{"content", "truncated"}}, "length")).ok());
+    EXPECT_EQ(truncated->Finish().status().code(), core::ErrorCode::ResourceExhausted);
 }
 
 TEST(LlmStreamDecoderTest, EnforcesAllLimitsAndPreservesSinkFailure) {

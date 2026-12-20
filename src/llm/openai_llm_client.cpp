@@ -315,12 +315,14 @@ public:
                          net::HttpClientRequest http_request,
                          IAsyncLlmClient::Callback callback,
                          PayloadTrace trace,
-                         std::unique_ptr<ILlmStreamDecoder> decoder = {})
+                         std::unique_ptr<ILlmStreamDecoder> decoder = {},
+                         std::shared_ptr<std::atomic<bool>> generation_completed = {})
         : owner_(std::move(owner)),
           request_(std::move(request)),
           http_request_(std::move(http_request)),
           retry_timer_(owner_->retry_context),
-          callback_(std::move(callback)), decoder_(std::move(decoder)), trace_(std::move(trace)) {}
+          callback_(std::move(callback)), decoder_(std::move(decoder)), trace_(std::move(trace)),
+          generation_completed_(std::move(generation_completed)) {}
 
     void Start() noexcept {
         BeginAttempt();
@@ -410,14 +412,31 @@ private:
                     if (self->completed_.load() || self->cancel_requested_.load())
                         return core::Status::Error(core::ErrorCode::Cancelled, "LLM stream cancelled");
                     self->trace_.Append(bytes);
-                    return self->decoder_->Feed(bytes);
+                    auto status = self->decoder_->Feed(bytes);
+                    if (status.ok() && self->generation_completed_ &&
+                        self->generation_completed_->load(std::memory_order_acquire)) {
+                        // 流式响应已到达终态并完成校验：立即向业务层发出完成回调并终止后续传输读取。
+                        try {
+                            self->Finish(self->decoder_->Finish());
+                        } catch (...) {
+                            self->Finish(core::Status::Error(core::ErrorCode::InternalError,
+                                                            "LLM stream decoder finish failed"));
+                        }
+                        return core::Status::Error(core::ErrorCode::Cancelled, "LLM stream completed");
+                    }
+                    return status;
                 },
                 .on_complete = [self](core::Status status) {
                     std::lock_guard lock(self->stream_mutex_);
                     if (self->completed_.load()) return;
+                    const bool completed_before_error =
+                        !status.ok() && !self->cancel_requested_.load(std::memory_order_acquire) &&
+                        self->generation_completed_ &&
+                        self->generation_completed_->load(std::memory_order_acquire);
                     try {
-                        self->Finish(status.ok() ? self->decoder_->Finish()
-                                                 : core::Result<ChatCompletionResponse>(status));
+                        self->Finish((status.ok() || completed_before_error)
+                                         ? self->decoder_->Finish()
+                                         : core::Result<ChatCompletionResponse>(status));
                     } catch (...) {
                         self->Finish(core::Status::Error(core::ErrorCode::InternalError,
                                                         "LLM stream decoder finish failed"));
@@ -535,6 +554,7 @@ private:
     IAsyncLlmClient::Callback callback_;
     std::unique_ptr<ILlmStreamDecoder> decoder_;
     PayloadTrace trace_;
+    std::shared_ptr<std::atomic<bool>> generation_completed_;
     std::recursive_mutex stream_mutex_;
     std::mutex mutex_;
     std::shared_ptr<net::IAsyncHttpOperation> http_operation_;
@@ -644,17 +664,29 @@ core::Result<std::shared_ptr<IAsyncLlmOperation>> OpenAiAsyncLlmClient::SubmitCo
         auto built = BuildHttpRequest(impl_->options, request, trace);
         if (!built.ok()) return built.status();
         std::unique_ptr<ILlmStreamDecoder> decoder;
+        std::shared_ptr<std::atomic<bool>> generation_completed;
         if (request.stream) {
             if (!dynamic_cast<net::IAsyncStreamingHttpClient*>(&impl_->http_client))
                 return core::Status::Error(core::ErrorCode::Unimplemented, "HTTP client has no streaming capability");
+            generation_completed = std::make_shared<std::atomic<bool>>(false);
+            auto user_sink = std::move(sink);
+            LlmEventSink wrapped_sink = [user_sink = std::move(user_sink), generation_completed](
+                                            const LlmStreamEvent& event) {
+                auto status = user_sink ? user_sink(event) : core::Status::Ok();
+                if (status.ok() && event.kind == LlmStreamEventKind::GenerationCompleted) {
+                    generation_completed->store(true, std::memory_order_release);
+                }
+                return status;
+            };
             LlmProtocolContext context{impl_->options.default_model, impl_->options.response_validation,
-                                       impl_->options.stream_limits, std::move(sink)};
+                                       impl_->options.stream_limits, std::move(wrapped_sink)};
             auto created = impl_->options.protocol->CreateStreamDecoder(request, context);
             if (!created.ok()) return created.status();
             decoder = std::move(created).value();
         }
         auto operation = std::make_shared<AsyncOpenAiOperation>(
-            impl_, std::move(request), std::move(built).value(), std::move(callback), std::move(trace), std::move(decoder));
+            impl_, std::move(request), std::move(built).value(), std::move(callback), std::move(trace),
+            std::move(decoder), std::move(generation_completed));
         if (auto status = impl_->Register(operation); !status.ok()) {
             return status;
         }
