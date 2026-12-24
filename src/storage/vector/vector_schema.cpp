@@ -1,3 +1,10 @@
+#include "vector_schema.h"
+
+namespace agent::vector_storage {
+
+namespace {
+
+constexpr std::string_view kVectorSchemaV1Sql = R"sql(
 -- Phase 4 Vector Storage Schema
 -- SQLite 唯一真源，Faiss 作为懒加载 hydrated cache
 -- 设计原则：纯标准 SQL，细粒度分区键，tenant_id 从 day 1 进 schema
@@ -79,3 +86,12 @@ CREATE INDEX IF NOT EXISTS idx_entries_partition ON vector_entries(partition_id)
 CREATE INDEX IF NOT EXISTS idx_entries_active ON vector_entries(partition_id, forgotten);
 CREATE INDEX IF NOT EXISTS idx_entries_content ON vector_entries(partition_id, content_hash);
 CREATE INDEX IF NOT EXISTS idx_entries_expiry ON vector_entries(expires_at_ms) WHERE expires_at_ms IS NOT NULL;
+)sql";
+
+} // namespace
+
+std::string_view VectorSchemaV1Sql() noexcept {
+    return kVectorSchemaV1Sql;
+}
+
+} // namespace agent::vector_storage

@@ -296,6 +296,8 @@ target_link_libraries(agent_storage PUBLIC
 add_library(agent_vector_storage STATIC
     src/storage/vector/vector_metadata.h
     src/storage/vector/vector_repository.h
+    src/storage/vector/vector_schema.h
+    src/storage/vector/vector_schema.cpp
     src/storage/vector/sqlite_vector_repository.h
     src/storage/vector/sqlite_vector_repository.cpp
     src/storage/vector/vector_fingerprint.h

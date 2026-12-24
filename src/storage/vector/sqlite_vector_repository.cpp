@@ -1,12 +1,10 @@
 #include "sqlite_vector_repository.h"
+#include "vector_schema.h"
 #include "sqlite/sqlite_connection_pool.h"
 #include "sqlite/sqlite_connection.h"
 #include "sqlite/sqlite_statement.h"
 #include "sqlite/sqlite_transaction.h"
 
-#include <fstream>
-#include <sstream>
-#include <filesystem>
 #include <chrono>
 #include <cstring>
 #include <array>
@@ -23,25 +21,8 @@ using storage::sqlite::SqliteTransaction;
 
 constexpr std::chrono::milliseconds kAcquireTimeout{5000};
 
-std::string LoadSchemaSQL() {
-    std::filesystem::path schema_path = std::filesystem::path(__FILE__).parent_path() / "schema.sql";
-    std::ifstream file(schema_path);
-    if (!file) {
-        return "";
-    }
-    std::stringstream buffer;
-    buffer << file.rdbuf();
-    return buffer.str();
-}
-
 core::Status ApplyVectorSchemaV1(storage::sqlite::SqliteConnection& connection) {
-    const auto schema_sql = LoadSchemaSQL();
-    if (schema_sql.empty()) {
-        return core::Status::Error(
-            core::ErrorCode::InternalError,
-            "failed to load vector schema.sql");
-    }
-    return connection.Execute(schema_sql);
+    return connection.Execute(std::string(VectorSchemaV1Sql()));
 }
 
 const std::array<storage::sqlite::SqliteMigrationStep, 1> kVectorMigrations{{
